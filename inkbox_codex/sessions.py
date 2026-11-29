@@ -118,6 +118,7 @@ class _Turn:
     before_submit: Optional[Callable[[], Awaitable[None]]] = None
     activity_started: bool = False
     delivery_failed: bool = False
+    delivery_error: Optional[BaseException] = None
 
 # Leading slash-commands the human can text to steer the conversation itself.
 # The bridge acts on these locally — they never reach Codex as a turn.
@@ -1065,6 +1066,7 @@ class ContactSession:
         while not self._shutting_down and not self._queue.empty():
             turn = await self._queue.get()
             outcome = "cancelled"
+            error = None
             tracked_imessage = self._threaded_turn(turn)
             delivery_scope = managed_work.scope(turn.managed_work)
             delivery_scope.__enter__()
@@ -1093,17 +1095,18 @@ class ContactSession:
                 await self._run_turn(turn)
                 outcome = ("uncertain" if self._shutting_down else "cancelled" if self._interrupting
                            else "failed" if turn.delivery_failed else "completed")
+                error = turn.delivery_error
                 if turn.completion is not None and not turn.completion.done():
                     if self._shutting_down:
                         turn.completion.set_exception(CodexAppServerError("Gateway stopped before the reply was confirmed"))
                     else:
                         turn.completion.set_result(None)
             except _TerminalReplyUncertain as exc:
-                outcome = "uncertain"
+                outcome, error = "uncertain", exc
                 if turn.completion is not None and not turn.completion.done():
                     turn.completion.set_exception(exc)
             except Exception as exc:
-                outcome = "cancelled" if self._interrupting else "failed"
+                outcome, error = "cancelled" if self._interrupting else "failed", exc
                 if turn.completion is not None:
                     if not turn.completion.done():
                         turn.completion.set_exception(exc)
@@ -1147,7 +1150,7 @@ class ContactSession:
                         except Exception:
                             logger.warning("Could not checkpoint the iMessage turn outcome")
                 finally:
-                    managed_work.finish(turn, outcome)
+                    managed_work.finish(turn, outcome, error)
                     delivery_scope.__exit__(None, None, None)
 
     async def _flush_context(self) -> None:
@@ -1608,6 +1611,7 @@ class ContactSession:
             await self._reply(reply, turn=delivery_turn)
         except Exception as exc:
             turn.delivery_failed = True
+            turn.delivery_error = exc
             if turn.reply_mode == "whatsapp":
                 from .whatsapp import REPLY_REJECTED_NOTICE, WhatsAppReplyRejected
                 if isinstance(exc, WhatsAppReplyRejected):

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.47 (unreleased)
+
+- Report hosted agent turn outcomes to a Unix datagram socket named by `INKBOX_TURN_REPORT_SOCKET`: one JSON datagram (at most 64 KiB) when a turn starts and when it completes, fails, or ends with an unknown outcome, with a failure reason and error details when known. Turns cut off by a previous process exit are reported as `unknown` on start. Reports are best effort and never block or fail a turn; nothing is sent when the variable is unset.
+
 ## 0.2.46 (unreleased)
 
 - Fail an inbound A2A task with a generic reason when its Codex turn fails before any outcome was sent, instead of leaving the task working. Raw error details are not sent to the caller. The failure is retried briefly, and if it still cannot be sent the task stays eligible for catch-up when a self-hosted bridge restarts.

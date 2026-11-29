@@ -12,6 +12,8 @@ class DeliveryWork:
     def __init__(self):
         self.parts = set()
         self.failed = False
+        self.uncertain = False
+        self.error = None
         self.sealed = False
         self.done = asyncio.get_running_loop().create_future()
 
@@ -20,8 +22,10 @@ class DeliveryWork:
             raise RuntimeError('Delivery work was already completed')
         self.parts.add(part)
 
-    def finish(self, part, *, success):
+    def finish(self, part, *, success, uncertain=False, error=None):
         self.failed |= not success
+        self.uncertain |= uncertain
+        self.error = self.error or error
         self.parts.discard(part)
         self.check()
 
@@ -50,9 +54,10 @@ def attach(turn):
             turn.managed_work.append(work)
 
 
-def finish(turn, outcome):
+def finish(turn, outcome, error=None):
     for work in turn.managed_work:
-        work.finish(id(turn), success=outcome in {'completed', 'cancelled'})
+        work.finish(id(turn), success=outcome in {'completed', 'cancelled'},
+                    uncertain=outcome == 'uncertain', error=error)
     turn.managed_work.clear()
 
 
@@ -70,9 +75,10 @@ def spawn(coroutine, **kwargs):
     for work in owners:
         work.add(task)
     def finished(done):
-        success = not done.cancelled() and done.exception() is None
+        error = None if done.cancelled() else done.exception()
         for work in owners:
-            work.finish(done, success=success)
+            work.finish(done, success=not done.cancelled() and error is None,
+                        uncertain=done.cancelled(), error=error)
     if owners:
         task.add_done_callback(finished)
     return task
