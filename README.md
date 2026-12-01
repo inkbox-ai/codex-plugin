@@ -1124,6 +1124,9 @@ On a live call, the OpenAI Realtime voice agent additionally gets `consult_agent
 python -m pytest
 ```
 
+When a PR bumps the package version, prefix its title with the new semantic version
+in backticks, followed by a colon and space: `` `0.0.0`: PR title ``.
+
 ## Architecture notes
 
 - **Tunnel-first inbound**: with a signing key, the gateway opens an Inkbox tunnel, reconciles mail/text/iMessage plus `call.ended` subscriptions, and sets the identity's incoming-call action from the selected stack — `hosted_agent` for Voice AI or `auto_accept` plus the call WebSocket for local stacks.
