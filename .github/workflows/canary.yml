@@ -29,7 +29,7 @@ jobs:
       - name: Install bridge + test deps
         run: |
           uv pip install --system \
-            "inkbox @ git+https://github.com/inkbox-ai/inkbox.git@8e8e62f048dfa58131a426158efa26206db78b83#subdirectory=sdk/python" \
+            "inkbox @ git+https://github.com/inkbox-ai/inkbox.git@975b1be77fce807e3ec0a311c78d954f29ba41ef#subdirectory=sdk/python" \
             -e . pytest
 
       - name: Install pinned Codex
