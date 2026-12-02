@@ -183,3 +183,33 @@ def test_ingress_reports_uncertain_turn_as_unknown(receiver, tmp_path, monkeypat
         finally:
             await ingress.close()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(('error', 'code'), [
+    (CodexTurnFailed({'message': 'Quota exceeded.', 'codexErrorInfo': 'usageLimitExceeded'}), 'model_quota_exceeded'),
+    (CodexTurnFailed({'message': "Error code: 429 - {'error': {'code': 'insufficient_quota'}}",
+                      'codexErrorInfo': {'responseTooManyFailedAttempts': {'httpStatusCode': 429}}}),
+     'model_quota_exceeded'),
+    (CodexTurnFailed({'error_code': 'included_credits_exhausted'}), 'model_quota_exceeded'),
+    (CodexTurnFailed({'message': 'x', 'codexErrorInfo': 'unauthorized'}), 'model_auth_failed'),
+    (CodexTurnFailed({'message': 'x', 'codexErrorInfo': {'httpConnectionFailed': {'httpStatusCode': 401}}}),
+     'model_auth_failed'),
+    (CodexTurnFailed({'message': 'x', 'codexErrorInfo': 'modelNotFound'}), 'model_auth_failed'),
+    (CodexTurnFailed({'error_code': 'model_key_invalid'}), 'model_auth_failed'),
+    (CodexTurnFailed({'message': 'x', 'codexErrorInfo': {'responseTooManyFailedAttempts': {'httpStatusCode': 503}}}),
+     'model_unavailable'),
+    (CodexTurnFailed({'message': 'x', 'codexErrorInfo': {'responseStreamConnectionFailed': {'httpStatusCode': 429}}}),
+     'model_unavailable'),
+    (CodexTurnFailed({'message': 'x', 'codexErrorInfo': 'serverOverloaded'}), 'model_unavailable'),
+    (CodexTurnFailed({'error_code': 'model_upstream_failed'}), 'model_unavailable'),
+    (CodexTurnFailed({'message': 'x', 'codexErrorInfo': 'contextWindowExceeded'}), None),
+    (CodexTurnFailed({'message': 'x', 'codexErrorInfo': 'sandboxError'}), None),
+    (CodexTurnFailed({'message': 'x', 'codexErrorInfo': {'responseStreamDisconnected': {'httpStatusCode': None}}}), None),
+    (CodexTurnFailed('turn failed'), None),
+    (CodexAppServerError('Codex app-server exited'), None),
+    (TimeoutError('agent turn did not finish within 30 minutes'), None),
+    (RuntimeError('anything else'), None),
+    (None, None),
+])
+def test_delivery_failure_mapping(error, code):
+    assert turn_report.delivery_failure(error) == code

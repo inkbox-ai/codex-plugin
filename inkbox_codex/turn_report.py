@@ -52,14 +52,18 @@ def reason_for(error: BaseException | None) -> str | None:
     return "internal_error"
 
 
-def _model_reason(detail) -> str:
+def _details(detail):
     from .managed_chat import failure_code
     info = detail.get("codexErrorInfo") if isinstance(detail, dict) else None
     status = None
     if isinstance(info, dict) and len(info) == 1:
         (info, extra), = info.items()
         status = extra.get("httpStatusCode") if isinstance(extra, dict) else None
-    code = failure_code(detail)
+    return info, status, failure_code(detail)
+
+
+def _model_reason(detail) -> str:
+    info, status, code = _details(detail)
     if info == "unauthorized" or status in {401, 403} or code in {"model_key_invalid", "model_key_missing"}:
         return "model_auth_rejected"
     if info == "usageLimitExceeded" or code in {"included_credits_exhausted", "included_credits_unavailable"}:
@@ -69,6 +73,25 @@ def _model_reason(detail) -> str:
     if info == "sandboxError":
         return "tool_error"
     return "model_error"
+
+
+def delivery_failure(error: BaseException | None) -> str | None:
+    """Managed inbox failure code for a turn the model provider ended, or None when unclassified."""
+    from .codex_client import CodexTurnFailed
+    if not isinstance(error, CodexTurnFailed):
+        return None
+    info, status, code = _details(error.error)
+    if (info == "usageLimitExceeded" or "insufficient_quota" in str(error.error)
+            or code in {"included_credits_exhausted", "included_credits_unavailable"}):
+        return "model_quota_exceeded"
+    if info in {"unauthorized", "modelNotFound"} or status in {401, 403} or code in {"model_key_invalid", "model_key_missing"}:
+        return "model_auth_failed"
+    # Codex retries transport and server errors before it fails the turn.
+    if (info in {"rateLimitExceeded", "serverOverloaded", "internalServerError", "responseTooManyFailedAttempts"}
+            or status == 429 or (type(status) is int and status >= 500)
+            or code in {"model_rate_limited", "model_upstream_failed"}):
+        return "model_unavailable"
+    return None
 
 
 def _encode(body: dict) -> bytes | None:

@@ -207,3 +207,97 @@ def test_hosted_mode_ignores_legacy_subscription_without_bypassing_signature(mon
         provider.verify = lambda **_: False
         assert (await gateway._accept_webhook(request)).status == 401
     asyncio.run(scenario())
+
+
+def run_failed_turn(tmp_path, monkeypatch, error, *, tool=False):
+    from inkbox_codex.managed_work import spawn
+
+    monkeypatch.setenv('INKBOX_CODEX_HOME', str(tmp_path))
+
+    async def scenario():
+        sent = []
+        session = make_session(sent)
+
+        async def run(*_, **__):
+            if tool:
+                async def side_effect():
+                    sent.append('tool')
+                await spawn(side_effect())
+            raise error
+        session._ensure_client = AsyncMock(return_value=SimpleNamespace(thread_id='thread', run=run))
+
+        async def route(_, payload):
+            session._queue.put_nowait(_Turn(text='Synthetic inbound', reply_mode='email',
+                                            reply_meta={'message_id': payload['id'], 'sender': 'sender@example.test'}))
+            await session._drain()
+            return web.json_response({'ok': True})
+
+        gateway = SimpleNamespace(cfg=SimpleNamespace(base_url='https://api.example.test', identity='example'),
+                                  _route_inkbox_event=route)
+        activation = str(uuid4())
+        payload = event(activation)
+        ingress = ManagedIngress(gateway, activation)
+        try:
+            ingress.inbox.accept(payload)
+            ingress.start()
+            async with asyncio.timeout(2):
+                while ingress.inbox.accept(payload)['state'] == 'accepted':
+                    await asyncio.sleep(0.01)
+            assert not tool or 'tool' in sent
+            return ingress.inbox.summary(), ingress.inbox.latest_failure()
+        finally:
+            await ingress.close()
+
+    return asyncio.run(scenario())
+
+
+def test_quota_failure_settles_the_delivery(tmp_path, monkeypatch):
+    from inkbox_codex.codex_client import CodexTurnFailed
+
+    error = CodexTurnFailed({'message': 'Quota exceeded. Check your plan and billing details.',
+                             'codexErrorInfo': 'usageLimitExceeded'})
+    summary, failure = run_failed_turn(tmp_path, monkeypatch, error)
+    assert summary['unknown'] == 0 and summary['review_required'] == 0
+    assert failure['code'] == 'model_quota_exceeded'
+
+
+def test_late_quota_failure_after_a_tool_is_failed(tmp_path, monkeypatch):
+    from inkbox_codex.codex_client import CodexTurnFailed
+
+    error = CodexTurnFailed({'message': 'Quota exceeded.', 'codexErrorInfo': 'usageLimitExceeded'})
+    summary, failure = run_failed_turn(tmp_path, monkeypatch, error, tool=True)
+    assert summary['unknown'] == 0 and failure['code'] == 'model_quota_exceeded'
+
+
+def test_auth_and_unavailable_failures_settle(tmp_path, monkeypatch):
+    from inkbox_codex.codex_client import CodexTurnFailed
+
+    auth = CodexTurnFailed({'message': 'denied', 'codexErrorInfo': {'httpConnectionFailed': {'httpStatusCode': 401}}})
+    assert run_failed_turn(tmp_path / 'auth', monkeypatch, auth)[1]['code'] == 'model_auth_failed'
+    busy = CodexTurnFailed({'message': 'unavailable',
+                            'codexErrorInfo': {'responseTooManyFailedAttempts': {'httpStatusCode': 503}}})
+    assert run_failed_turn(tmp_path / 'busy', monkeypatch, busy)[1]['code'] == 'model_unavailable'
+
+
+def test_unclassified_and_timed_out_turns_stay_unknown(tmp_path, monkeypatch):
+    from inkbox_codex.codex_client import CodexAppServerError
+
+    for name, error in (('other', RuntimeError('unexpected')),
+                        ('timeout', CodexAppServerError('Codex did not finish within 600s, so I restarted it.'))):
+        summary, failure = run_failed_turn(tmp_path / name, monkeypatch, error)
+        assert summary['unknown'] == 1 and failure is None
+
+
+def test_unclassified_part_keeps_a_classified_delivery_unknown():
+    from inkbox_codex.codex_client import CodexTurnFailed
+
+    async def scenario():
+        work = DeliveryWork()
+        work.add('model')
+        work.add('reply')
+        work.finish('model', success=False, error=CodexTurnFailed({'codexErrorInfo': 'usageLimitExceeded'}))
+        assert work.failure == 'model_quota_exceeded'
+        work.finish('reply', success=False, error=RuntimeError('send failed'))
+        work.seal()
+        assert await work.done is False and work.failure is None
+    asyncio.run(scenario())

@@ -5,6 +5,8 @@ import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from .turn_report import delivery_failure
+
 _current = ContextVar('managed_deliveries', default=())
 
 
@@ -14,6 +16,7 @@ class DeliveryWork:
         self.failed = False
         self.uncertain = False
         self.error = None
+        self.failure = None
         self.sealed = False
         self.done = asyncio.get_running_loop().create_future()
 
@@ -23,6 +26,10 @@ class DeliveryWork:
         self.parts.add(part)
 
     def finish(self, part, *, success, uncertain=False, error=None):
+        if not success:
+            # The delivery failed only if every failed part has a classified failure.
+            code = None if uncertain else delivery_failure(error)
+            self.failure = code if not self.failed or self.failure else None
         self.failed |= not success
         self.uncertain |= uncertain
         self.error = self.error or error

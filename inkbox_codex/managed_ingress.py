@@ -54,7 +54,7 @@ class ManagedIngress:
             if reported:
                 turn_report.report(event_id, 'started', started_unix_ms=started)
             completed = False
-            state, error, reason = 'unknown', None, None
+            state, error, reason, failure = 'unknown', None, None, None
             try:
                 async with asyncio.timeout(86400):
                     payload = await refresh_media(self.gateway, payload)
@@ -68,6 +68,7 @@ class ManagedIngress:
                         work.seal()
                         if 200 <= response.status < 300:
                             completed = await work.done
+                            failure = None if work.uncertain else work.failure
                             state, error = ('unknown' if work.uncertain else 'failed'), work.error
                         else:
                             state, reason = 'failed', 'internal_error'
@@ -77,7 +78,7 @@ class ManagedIngress:
                 logger.warning("Managed delivery outcome is unknown (%s)", type(exc).__name__)
                 completed, error = False, exc
             finally:
-                self.inbox.finish(event_id, completed=completed)
+                self.inbox.finish(event_id, completed=completed, failure=failure)
                 if reported:
                     turn_report.report(event_id, 'completed' if completed else state, error=error, reason=reason,
                                        started_unix_ms=started, finished_unix_ms=turn_report.now_ms())

@@ -163,7 +163,7 @@ def test_hosted_delivery_is_persisted_then_run(tmp_path, monkeypatch):
                     break
                 await asyncio.sleep(0.02)
             await _drain(gw._inbound)
-            assert ingress.inbox.summary() == {"pending": 0, "active": 0, "unknown": 0, "review_required": 0}
+            assert ingress.inbox.summary() == {"pending": 0, "active": 0, "in_flight": 0, "unsettled": 0, "unknown": 0, "review_required": 0}
             repeat = await gw._handle_webhook(_Request(envelope))
             assert json.loads(repeat.text)["state"] == "completed"
         finally:
