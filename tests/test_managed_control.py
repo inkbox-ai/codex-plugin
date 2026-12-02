@@ -222,3 +222,36 @@ def test_rejected_registration_does_not_pin_managed_lifecycle(tmp_path):
         store.acknowledge_registration(job['id'], store.registrations()[0]['revision'], error='Minimum interval is 10 minutes')
         assert store.registrations()[0]['registered'] is False
         assert asyncio.run(gateway.managed_status())['pending_schedule_sync'] == 0
+
+
+def test_unsettled_failed_delivery_does_not_make_status_unknown(tmp_path):
+    from uuid import uuid4
+    from inkbox_codex.gateway import InkboxGateway
+    from inkbox_codex.managed_inbox import ManagedInbox
+    from tests.test_managed_inbox import event
+    activation = str(uuid4())
+    inbox = ManagedInbox(tmp_path / 'inbox' / 'events.sqlite3', activation)
+    with ScheduleStore(tmp_path / 'jobs.sqlite') as store:
+        store.use_external_timer()
+        gateway = InkboxGateway.__new__(InkboxGateway)
+        gateway._readiness = AsyncMock(return_value={'companion': {'readable': True}, 'codex': {'startup_ok': True}})
+        gateway.sessions = SimpleNamespace(sessions={})
+        gateway._companion_receiver = SimpleNamespace(last_completed_unix_ms=0)
+        gateway._managed_draining = False
+        gateway._managed_ingress = 0
+        gateway._hosted_call_jobs = {}
+        gateway._a2a_jobs = {}
+        gateway._scheduler = SimpleNamespace(store=store, _unrecorded_hosts=set())
+        gateway._managed_control = SimpleNamespace(ingress=SimpleNamespace(inbox=inbox, tasks=[]), chat=None)
+        try:
+            for number, failure in ((1, None), (2, 'model_quota_exceeded')):
+                inbox.accept(event(activation, number))
+                inbox.claim()
+                inbox.finish(event(activation, number)['id'], completed=False, failure=failure)
+            status = asyncio.run(gateway.managed_status())
+            assert status['unknown'] is False and status['active'] == 0
+            assert (status['unsettled'], status['review_required']) == (1, 0)
+            assert status['last_delivery_failure']['code'] == 'model_quota_exceeded'
+            assert status['last_delivery_failure']['event_id'] == event(activation, 2)['id']
+        finally:
+            inbox.close()
