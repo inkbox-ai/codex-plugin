@@ -297,7 +297,10 @@ def test_unclassified_part_keeps_a_classified_delivery_unknown():
         work.add('reply')
         work.finish('model', success=False, error=CodexTurnFailed({'codexErrorInfo': 'usageLimitExceeded'}))
         assert work.failure == 'model_quota_exceeded'
-        work.finish('reply', success=False, error=RuntimeError('send failed'))
+        send_failed = RuntimeError('send failed')
+        work.finish('reply', success=False, error=send_failed)
         work.seal()
         assert await work.done is False and work.failure is None
+        # The report names the unclassified error that kept the delivery unknown, not the quota refusal.
+        assert work.error is send_failed
     asyncio.run(scenario())

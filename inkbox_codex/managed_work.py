@@ -29,6 +29,9 @@ class DeliveryWork:
         if not success:
             # The delivery failed only if every failed part has a classified failure.
             code = None if uncertain else delivery_failure(error)
+            if error is not None and (self.error is None or (code is None and self.failure is not None)):
+                # The reported error is the one that decided the outcome: an unclassified part outranks a classified one.
+                self.error = error
             self.failure = code if not self.failed or self.failure else None
         self.failed |= not success
         self.uncertain |= uncertain

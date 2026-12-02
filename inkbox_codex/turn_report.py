@@ -71,7 +71,7 @@ def _payment_required(status, detail) -> bool:
 
 def _model_reason(detail) -> str:
     info, status, code = _details(detail)
-    if info == "unauthorized" or status in {401, 403} or code in {"model_key_invalid", "model_key_missing"}:
+    if info in {"unauthorized", "modelNotFound"} or status in {401, 403} or code in {"model_key_invalid", "model_key_missing"}:
         return "model_auth_rejected"
     if (info == "usageLimitExceeded" or "insufficient_quota" in str(detail) or _payment_required(status, detail)
             or code in {"included_credits_exhausted", "included_credits_unavailable"}):

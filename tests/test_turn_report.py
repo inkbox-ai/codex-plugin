@@ -81,6 +81,7 @@ def test_failed_and_unknown_carry_reason_and_error(receiver):
     (CodexTurnFailed({'message': 'x', 'codexErrorInfo': 'unauthorized'}), 'model_auth_rejected'),
     (CodexTurnFailed({'message': 'x', 'codexErrorInfo': {'httpConnectionFailed': {'httpStatusCode': 401}}}),
      'model_auth_rejected'),
+    (CodexTurnFailed({'message': 'x', 'codexErrorInfo': 'modelNotFound'}), 'model_auth_rejected'),
     (CodexTurnFailed({'message': 'x', 'codexErrorInfo': 'usageLimitExceeded'}), 'model_quota_exhausted'),
     (CodexTurnFailed({'error_code': 'included_credits_exhausted'}), 'model_quota_exhausted'),
     (CodexTurnFailed({'message': "Error code: 429 - {'error': {'code': 'insufficient_quota'}}",
