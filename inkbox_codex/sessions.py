@@ -27,7 +27,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 
 try:
     from . import managed_work
-    from .codex_client import CodexAppServerClient, CodexAppServerError, CodexTurnResult
+    from .codex_client import CodexAppServerClient, CodexAppServerError, CodexTurnFailed, CodexTurnResult
     from .companion import same_author
     from .elicitation import elicitation_response, format_elicitation, is_approval
     from .config import (
@@ -45,7 +45,7 @@ try:
     from .prompts import build_channel_prompt, frame_inbound, mentions_agent
 except ImportError:  # pragma: no cover - direct local import/test fallback
     import managed_work
-    from codex_client import CodexAppServerClient, CodexAppServerError, CodexTurnResult
+    from codex_client import CodexAppServerClient, CodexAppServerError, CodexTurnFailed, CodexTurnResult
     from companion import same_author
     from elicitation import elicitation_response, format_elicitation, is_approval
     from config import BridgeConfig, a2a_turn_context_path, hosted_sms_turn_context_path
@@ -1153,6 +1153,19 @@ class ContactSession:
                     managed_work.finish(turn, outcome, error)
                     delivery_scope.__exit__(None, None, None)
 
+    def _reply_settlement(self, turn) -> Optional[str]:
+        """The terminal reply receipt for this turn: accepted, uncertain or None."""
+        from .terminal_reply import settlement, source as reply_source
+        bound_reply = reply_source(turn.reply_mode, turn.reply_meta)
+        if not (bound_reply and self.identity_info.get("id") and self.identity_info.get("api_origin")):
+            return None
+        from inkbox.remote_mcp import RemoteMcp
+        from .imessage import _private_dir
+        journal = _private_dir("remote_calls") / ("reply-" + hashlib.sha256(self.chat_id.encode()).hexdigest() + ".sqlite")
+        remote = RemoteMcp(api_key=self.cfg.api_key, base_url=self.identity_info["api_origin"],
+            identity=self.identity_info["id"], journal_path=journal)
+        return settlement(remote, bound_reply, journal)
+
     async def _flush_context(self) -> None:
         if not self._pending_context:
             return
@@ -1486,18 +1499,9 @@ class ContactSession:
                 turn_result = await operation
             reply_text = turn_result.text if turn.capture_tools else turn_result
             reply = reply_text.strip()
-            from .terminal_reply import settlement, source as reply_source
-            reply_state = None
-            bound_reply = reply_source(turn.reply_mode, turn.reply_meta)
-            if bound_reply and self.identity_info.get("id") and self.identity_info.get("api_origin"):
-                from inkbox.remote_mcp import RemoteMcp
-                from .imessage import _private_dir
-                journal = _private_dir("remote_calls") / ("reply-" + hashlib.sha256(self.chat_id.encode()).hexdigest() + ".sqlite")
-                remote = RemoteMcp(api_key=self.cfg.api_key, base_url=self.identity_info["api_origin"],
-                    identity=self.identity_info["id"], journal_path=journal)
-                reply_state = settlement(remote, bound_reply, journal)
-                if reply_state is not None:
-                    reply = "[SILENT]"
+            reply_state = self._reply_settlement(turn)
+            if reply_state is not None:
+                reply = "[SILENT]"
             if self._threaded_turn(turn) and not self._interrupting and not self._shutting_down:
                 already_sent = await self._imessage_state("result", turn.reply_meta or {}, reply)
                 if already_sent is True:
@@ -1508,6 +1512,13 @@ class ContactSession:
             if reply_state == "uncertain" and turn.future is None:
                 raise _TerminalReplyUncertain("Terminal reply delivery could not be confirmed")
         except Exception as exc:
+            # A failure after the agent's reply went out does not undo the reply.
+            if turn.future is None and isinstance(exc, CodexTurnFailed):
+                reply_state = self._reply_settlement(turn)
+                if reply_state == "accepted":
+                    return
+                if reply_state == "uncertain":
+                    raise _TerminalReplyUncertain("Terminal reply delivery could not be confirmed") from exc
             # A capture turn must always settle its waiter — surface the error
             # there. A normal turn re-raises so _drain shows the human a notice.
             if turn.future is not None and not turn.future.done():
