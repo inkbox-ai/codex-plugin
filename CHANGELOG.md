@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.47 (unreleased)
+
+- Report hosted agent turn outcomes to a Unix datagram socket named by `INKBOX_TURN_REPORT_SOCKET`: one JSON datagram (at most 64 KiB) when a turn starts and when it completes, fails, or ends with an unknown outcome, with a failure reason and error details when known. Turns cut off by a previous process exit are reported as `unknown` on start. Reports are best effort and never block or fail a turn; nothing is sent when the variable is unset.
+- Record a hosted delivery as failed instead of unknown when its Codex turn ends with a classified model error: quota or credit exhaustion (`model_quota_exceeded`), a rejected or unauthorized model key (`model_auth_failed`), or a rate limit or server error that outlasted Codex's retries (`model_unavailable`). A failed delivery is settled at once, is never replayed, and no longer keeps the agent's activity unknown. Unclassified errors, timeouts, and interrupted turns stay unknown.
+- Require Inkbox SDK 0.7.44.
+
 ## 0.2.46 (unreleased)
 
 - Fail an inbound A2A task with a generic reason when its Codex turn fails before any outcome was sent, instead of leaving the task working. Raw error details are not sent to the caller. The failure is retried briefly, and if it still cannot be sent the task stays eligible for catch-up when a self-hosted bridge restarts.

@@ -1067,6 +1067,7 @@ without TOTP must have it configured before the agent can generate codes.
 | `INKBOX_REALTIME_FALLBACK_TO_INKBOX_STT_TTS` | no | `true` | Fall back to Inkbox STT/TTS if OpenAI connect fails. |
 | `INKBOX_EXTERNAL_EVENTS_ENABLED` | no | `false` | Wake the agent on unrecognised (external) webhooks — see [External events](#external-events). |
 | `INKBOX_WEBHOOK_SECRET_<NAME>` | per provider | - | Verification secret for a registered third-party webhook provider (e.g. `INKBOX_WEBHOOK_SECRET_GITHUB`). |
+| `INKBOX_TURN_REPORT_SOCKET` | no | unset | Unix datagram socket that receives hosted turn outcome reports. See [Turn outcome reports](#turn-outcome-reports). |
 | `INKBOX_WEBHOOK_SECRET_MOCK` | mock provider | - | Expected plaintext value of the `X-Inkbox-Mock-Secret` header. Use a random secret. |
 
 ## Tools exposed to Codex
@@ -1178,6 +1179,21 @@ report; the key itself is not needed in the terminal. Runtime processes still
 require their own signing key. Managed delivery does not require ordinary webhook
 subscriptions. Standalone diagnostics are unchanged. These checks do not send
 messages or prove end-to-end delivery.
+
+### Turn outcome reports
+
+When the host sets `INKBOX_TURN_REPORT_SOCKET` to the path of a Unix datagram socket, the gateway reports each hosted delivery that starts an agent turn. Unset, nothing is sent. Each transition is one UTF-8 JSON datagram of at most 64 KiB, sent best effort without blocking; a missing or full socket never affects the turn.
+
+```json
+{"version":1,"event_id":"evt_<64 hex>","state":"failed","reason":"model_auth_rejected",
+ "error":{"type":"CodexTurnFailed","message":"...","stack":"...","log_tail":"..."},
+ "started_unix_ms":1767225600000,"finished_unix_ms":1767225612000}
+```
+
+- `event_id` is the delivery's event ID. `state` is `started`, `completed`, `failed`, or `unknown` (the outcome cannot be confirmed).
+- `reason` and `error` appear only on `failed` and `unknown`, and only when known. `reason` is `timeout` (the turn limit was reached), `crashed` (Codex exited, or the gateway stopped mid-turn), `model_auth_rejected`, `model_quota_exhausted`, `model_rate_limited`, `model_error` (another model-side turn failure), `tool_error` (a sandbox failure), or `internal_error`.
+- `error` holds the exception type, message, stack, and the last 50 gateway log lines. Long fields are truncated to fit: the message keeps its start, the stack and log tail keep their end.
+- On start, a turn left running when the previous gateway process exited is reported as `unknown` with reason `crashed`, on every start until the delivery is resolved. Receivers should ignore repeated and invalid reports.
 
 ### Incoming voice notes
 

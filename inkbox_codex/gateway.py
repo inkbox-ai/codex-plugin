@@ -1061,7 +1061,7 @@ class InkboxGateway:
         if not AIOHTTP_AVAILABLE:
             raise RuntimeError("aiohttp is not installed; run: pip install aiohttp")
         if not INKBOX_AVAILABLE:
-            raise RuntimeError("inkbox SDK is not installed; run: uv pip install 'inkbox>=0.7.41,<1.0.0'")
+            raise RuntimeError("inkbox SDK is not installed; run: uv pip install 'inkbox>=0.7.44,<1.0.0'")
         if not self.cfg.api_key or not self.cfg.identity:
             raise RuntimeError("INKBOX_API_KEY and INKBOX_IDENTITY must be set (see README)")
         if self.cfg.voice_stack_invalid_value:
@@ -1719,6 +1719,8 @@ class InkboxGateway:
         active += self._managed_ingress
         ingress = getattr(getattr(self, "_managed_control", None), "ingress", None)
         ingress_unknown = False
+        unsettled = review_required = 0
+        failure = None
         last_completed = getattr(self._companion_receiver, "last_completed_unix_ms", 0)
         chat = getattr(getattr(self, "_managed_control", None), "chat", None)
         if chat is not None:
@@ -1730,7 +1732,10 @@ class InkboxGateway:
             last_completed = max(last_completed, ingress.inbox.last_completed_unix_ms())
             summary = ingress.inbox.summary()
             active += summary['pending'] + summary['active']
-            ingress_unknown |= bool(summary['unknown'] or any(task.done() for task in ingress.tasks))
+            # Finished deliveries with an unknown outcome are reported apart from `unknown`; they cannot keep the agent busy.
+            unsettled, review_required = summary['unsettled'], summary['review_required']
+            failure = ingress.inbox.latest_failure()
+            ingress_unknown |= any(task.done() for task in ingress.tasks)
         active += sum(not task.done() for task in self._hosted_call_jobs.values())
         if getattr(self, "_inbound", None) is not None:
             active += self._inbound.pending()
@@ -1744,6 +1749,8 @@ class InkboxGateway:
             "ready": transport_ready, "active": active + inbox.get("pending_count", 0),
             "last_completed_unix_ms": last_completed,
             "pending_schedule_sync": len(scheduler.store.registrations(pending_only=True)),
+            "unsettled": unsettled, "review_required": review_required,
+            **({"last_delivery_failure": failure} if failure else {}),
             "unknown": bool(ingress_unknown or not inbox["readable"] or inbox.get("execution_unknown", inbox.get("blocked_conversations", 0))
                             or not status.get("imessage_threading", {}).get("readable", True)
                             or scheduler.store.orphaned_hosts() or scheduler._unrecorded_hosts),

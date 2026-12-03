@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 
+from . import turn_report
 from .managed_inbox import ManagedInbox
 from .managed_work import DeliveryWork, scope
 
@@ -22,6 +23,14 @@ class ManagedIngress:
         self.tasks = []
 
     def start(self):
+        if os.getenv(turn_report.ENV):
+            turn_report.install()
+            # Turns cut off by a previous process exit were never finished.
+            for (event_id,) in self.inbox.db.execute(
+                    "SELECT event_id FROM deliveries WHERE activation=? AND state='unknown' AND finished IS NULL"
+                    " AND settled_at IS NULL AND json_extract(payload,'$.hosted_delivery.starts_agent')=1"
+                    " AND json_extract(payload,'$.companion') IS NULL", (self.inbox.activation_id,)).fetchall():
+                turn_report.report(event_id, 'unknown', reason='crashed')
         self.tasks = [asyncio.create_task(self.loop()) for _ in range(4)]
         self.tasks.append(asyncio.create_task(self.loop(protocol_only=True)))
 
@@ -39,7 +48,13 @@ class ManagedIngress:
                 await asyncio.sleep(0.25)
                 continue
             event_id, payload = claimed
+            # Companion handoffs and protocol events do not run a turn under this delivery.
+            reported = bool(payload.get('hosted_delivery', {}).get('starts_agent')) and payload.get('companion') is None
+            started = turn_report.now_ms()
+            if reported:
+                turn_report.report(event_id, 'started', started_unix_ms=started)
             completed = False
+            state, error, reason, failure = 'unknown', None, None, None
             try:
                 async with asyncio.timeout(86400):
                     payload = await refresh_media(self.gateway, payload)
@@ -51,14 +66,22 @@ class ManagedIngress:
                         with scope((work,)):
                             response = await self.gateway._route_inkbox_event(payload['event_type'], payload)
                         work.seal()
-                        completed = 200 <= response.status < 300 and await work.done
+                        if 200 <= response.status < 300:
+                            completed = await work.done
+                            failure = None if work.uncertain else work.failure
+                            state, error = ('unknown' if work.uncertain else 'failed'), work.error
+                        else:
+                            state, reason = 'failed', 'internal_error'
             except asyncio.CancelledError:
                 raise
-            except Exception as error:  # noqa: BLE001
-                logger.warning("Managed delivery outcome is unknown (%s)", type(error).__name__)
-                completed = False
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Managed delivery outcome is unknown (%s)", type(exc).__name__)
+                completed, error = False, exc
             finally:
-                self.inbox.finish(event_id, completed=completed)
+                self.inbox.finish(event_id, completed=completed, failure=failure)
+                if reported:
+                    turn_report.report(event_id, 'completed' if completed else state, error=error, reason=reason,
+                                       started_unix_ms=started, finished_unix_ms=turn_report.now_ms())
 
 
 async def refresh_media(gateway, payload):

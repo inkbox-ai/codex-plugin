@@ -28,7 +28,7 @@ os._exit(0)
     subprocess.run([sys.executable, '-c', code, str(path), activation, json.dumps(event(activation))], check=True)
     inbox = ManagedInbox(path, activation)
     try:
-        assert inbox.summary() == {'pending': 1, 'active': 0, 'unknown': 0, 'review_required': 0}
+        assert inbox.summary() == {'pending': 1, 'active': 0, 'in_flight': 0, 'unsettled': 0, 'unknown': 0, 'review_required': 0}
         assert inbox.claim() == (event(activation)['id'], event(activation))
         assert inbox.claim() is None
         assert inbox.finish(event(activation)['id'], completed=True)
@@ -101,7 +101,7 @@ def test_old_completed_receipts_expire_without_dropping_unknown_or_pending(tmp_p
         inbox.finish(event(activation, 2)['id'], completed=False)
         inbox.db.execute('UPDATE deliveries SET finished=0')
         inbox.accept(event(activation, 3))
-        assert inbox.summary() == {'pending': 1, 'active': 0, 'unknown': 1, 'review_required': 0}
+        assert inbox.summary() == {'pending': 1, 'active': 0, 'in_flight': 0, 'unsettled': 1, 'unknown': 1, 'review_required': 0}
         assert inbox.db.execute('SELECT count(*) FROM deliveries').fetchone()[0] == 2
     finally:
         inbox.close()
@@ -211,7 +211,7 @@ def test_previous_boot_unknown_blocks_only_its_scope(tmp_path, monkeypatch):
     inbox.finish(first['id'], completed=False)
     inbox.accept(event(activation, 2) | {'companion': {'scope_id': 'scope-a'}})
     monkeypatch.setattr(module, 'boot_id', lambda: 'new-boot')
-    assert inbox.summary() == {'pending': 0, 'active': 0, 'unknown': 0, 'review_required': 1}
+    assert inbox.summary() == {'pending': 0, 'active': 0, 'in_flight': 0, 'unsettled': 0, 'unknown': 0, 'review_required': 1}
     assert inbox.claim() is None
     other = event(activation, 3) | {'companion': {'scope_id': 'scope-b'}}
     inbox.accept(other)
