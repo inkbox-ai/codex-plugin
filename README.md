@@ -952,6 +952,10 @@ curl --fail-with-body --request POST 'https://your-agent-host.example/webhook' \
   }'
 ```
 
+## Computer events
+
+`computer.*` events (created, started, stopped, paused, resumed, failed, deleted) run one turn each in a `computer:<computer_id>` session, so every event for a computer shares history and never mixes into a contact's session. Turns for one computer run in order; a later event does not interrupt an earlier one. The turn names the event, computer, state and failure category; the agent's text reply is not sent anywhere. The bridge does not subscribe to these events itself; a hosted agent receives the ones selected in its triggers.
+
 ## Email replies
 
 Automatic email replies use **reply-all** on the original message. The reply goes
