@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.48 (unreleased)
+
+- Handle `computer.created`, `computer.started`, `computer.stopped`, `computer.paused`, `computer.resumed`, `computer.failed`, and `computer.deleted` events, from a webhook subscription or as hosted deliveries. Each event runs a turn in one `computer:<computer_id>` session per computer, so repeat events for a computer share history and never enter a contact's session. Turns for one computer run in order without interrupting each other. The turn shows the event, computer id, state, failure category when present, and event time; its reply is not sent. A redelivered event runs once. Previously these events were ignored, or treated as external events when `INKBOX_EXTERNAL_EVENTS_ENABLED` was set.
+
 ## 0.2.47 (unreleased)
 
 - Report hosted agent turn outcomes to a Unix datagram socket named by `INKBOX_TURN_REPORT_SOCKET`: one JSON datagram (at most 64 KiB) when a turn starts and when it completes, fails, or ends with an unknown outcome, with a failure reason and error details when known. Turns cut off by a previous process exit are reported as `unknown` on start. Reports are best effort and never block or fail a turn; nothing is sent when the variable is unset.
