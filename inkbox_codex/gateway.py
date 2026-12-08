@@ -919,6 +919,12 @@ EXTERNAL_EVENT_UNVERIFIED_DIRECTIVE = (
     "in doubt, do nothing and stop."
 )
 
+COMPUTER_EVENT_DIRECTIVE = (
+    "This turn reports a lifecycle event for one of your computers, not a message "
+    "from a person. Your reply here is not delivered to anyone. If the event needs "
+    "follow-up, act with your tools; otherwise stop without doing anything."
+)
+
 
 def _message_too_long_reason(channel: str, content: str, max_chars: int) -> str:
     char_count = len(content or "")
@@ -2212,7 +2218,7 @@ class InkboxGateway:
             bool: True for a recognised Inkbox event shape.
         """
         if event_type and event_type.startswith(
-            ("message.", "text.", "imessage.", "whatsapp.", "a2a.", "call.", "slack.")
+            ("message.", "text.", "imessage.", "whatsapp.", "a2a.", "call.", "slack.", "computer.")
         ):
             return True
         explicit_call_id = envelope.get("call_id") or envelope.get("callId")
@@ -2385,9 +2391,9 @@ class InkboxGateway:
                 return web.Response(status=422, text=str(exc))
             return web.json_response({"ok": True, "deduped": not fresh})
 
-        event_id = envelope.get("id") if source == "inkbox" and envelope.get("event_type") in (
+        event_id = envelope.get("id") if source == "inkbox" and (envelope.get("event_type") in (
             "message.received", "text.received", "imessage.received", "call.ended",
-        ) else None
+        ) or str(envelope.get("event_type") or "").startswith("computer.")) else None
         dedup_id = f"inkbox:event:{event_id}" if isinstance(event_id, str) and event_id else request_id
         if self._dedup_begin(dedup_id):
             return web.json_response({"ok": True, "deduped": True})
@@ -2471,6 +2477,8 @@ class InkboxGateway:
             return await self._on_hosted_call_ended(envelope)
         if event_type == "inbound.received":
             return self._accept_inbound(envelope)
+        if event_type.startswith("computer."):
+            return self._on_computer_event(envelope)
         # Outbound delivery failures: tell the agent its message didn't land so
         # it can retry or reach the human another way.
         if event_type == "text.delivery_failed":
@@ -2744,6 +2752,45 @@ class InkboxGateway:
             await session.run_external(text, meta, timeout=inbound_events.TURN_TIMEOUT_S)
         except TimeoutError:
             raise TimeoutError(f"agent turn did not finish within {inbound_events.TURN_TIMEOUT_S // 60} minutes") from None
+
+    def _on_computer_event(self, envelope: Dict[str, Any]) -> "web.Response":
+        """Run one turn in the session of the computer the event is about; the reply is not sent."""
+        if self.sessions is None:
+            return web.json_response({"ok": True, "ignored": "no-sessions"})
+        data = envelope.get("data") if isinstance(envelope.get("data"), dict) else {}
+
+        def _clean(value: Any) -> str:
+            return " ".join(str(value or "").replace("[", "").replace("]", "").split())[:80]
+
+        computer_id = _clean(data.get("computer_id"))
+        if not computer_id:
+            logger.warning("[bridge] computer event without a computer id ignored")
+            return web.json_response({"ok": True, "ignored": "no-computer-id"})
+        event_type = _clean(envelope.get("event_type"))
+        lines = [
+            f"[inkbox:computer event={event_type} computer={computer_id}]",
+            COMPUTER_EVENT_DIRECTIVE,
+            "",
+            f"Event: {event_type}",
+            f"Computer: {computer_id}",
+            f"State: {_clean(data.get('state')) or 'unknown'}",
+        ]
+        if data.get("failure_category"):
+            lines.append(f"Failure category: {_clean(data['failure_category'])}")
+        if envelope.get("timestamp"):
+            lines.append(f"At: {_clean(envelope['timestamp'])}")
+        meta = {"external": True, "source": "computer", "event": event_type,
+                "event_key": _clean(envelope.get("id")), "verified": True}
+        # Keyed by computer only, so every event for it shares one session and never a contact's.
+        # Queued, not interrupting: a later event never cuts off the turn for an earlier one.
+        managed_work.spawn(self._run_computer_turn(f"computer:{computer_id}", "\n".join(lines), meta))
+        return web.json_response({"ok": True})
+
+    async def _run_computer_turn(self, chat_id: str, text: str, meta: Dict[str, Any]) -> None:
+        try:
+            await self.sessions.get(chat_id).run_external(text, meta)
+        except Exception:
+            logger.exception("[bridge] computer event turn failed: %s", chat_id)
 
     async def _report_inbound_failure(self, data: Dict[str, Any], error: str) -> None:
         """Report a failed delivery; raises when the report should be retried."""
