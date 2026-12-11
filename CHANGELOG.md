@@ -3,6 +3,9 @@
 ## 0.2.49 (unreleased)
 
 - Add `INKBOX_REMOTE_TOOLS_EXCLUDE`, a comma-separated list of remote Inkbox tool names to hide. Listed tools, and compatibility names that map to them, are left out of the tool list, and calls to them are refused. A listed name that is also a local tool hides only the remote tool: the local tool keeps working, and the name no longer conflicts with the remote catalog. Unset or empty keeps the full catalog.
+- When Inkbox refuses a model call for an account reason (`included_credits_unavailable`, `included_credits_exhausted`, `spending_limit_reached`, `model_capacity_reserved`, `customer_model_key_rejected` or `customer_credits_exhausted`), reply with the matching message from the Inkbox SDK, telling the sender the agent can't reply and what its owner needs to do. Hosted deliveries refused this way are recorded as `model_auth_failed` (rejected key) or `model_quota_exceeded` (every other reason).
+- A failed turn's reply no longer includes the error text. Other failures, including timeouts, get the generic "Sorry, I hit an error while working on that and had to stop. Try sending it again."
+- Require Inkbox SDK 0.7.54.
 
 ## 0.2.48 (unreleased)
 

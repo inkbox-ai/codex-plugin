@@ -63,7 +63,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/codex-home" "$RUNNER_TEMP/project"
 
       - name: Install bridge and protocol driver
-        run: pip install "inkbox @ git+https://github.com/inkbox-ai/inkbox.git@e8284a8c3b730c43a27a232d6d60e737985e3722#subdirectory=sdk/python" -e .
+        run: pip install "inkbox @ git+https://github.com/inkbox-ai/inkbox.git@206d3e19a58bdf1a7a5e2dc74584e6f911322779#subdirectory=sdk/python" -e .
 
       - name: Install Codex
         run: bash "$GITHUB_WORKSPACE/tests/ci/install_codex.sh"
