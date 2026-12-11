@@ -175,6 +175,16 @@ def test_mcp_server_preserves_codex_approval_prompts_by_default():
     assert server["default_tools_approval_mode"] == "prompt"
 
 
+def test_mcp_server_forwards_remote_tool_exclusions(monkeypatch):
+    monkeypatch.delenv("INKBOX_REMOTE_TOOLS_EXCLUDE", raising=False)
+    server, _tool_names = tools_mod.build_inkbox_mcp_server_config(BridgeConfig())
+    assert "INKBOX_REMOTE_TOOLS_EXCLUDE" not in server["env"]
+
+    monkeypatch.setenv("INKBOX_REMOTE_TOOLS_EXCLUDE", "example_a,example_b")
+    server, _tool_names = tools_mod.build_inkbox_mcp_server_config(BridgeConfig())
+    assert server["env"]["INKBOX_REMOTE_TOOLS_EXCLUDE"] == "example_a,example_b"
+
+
 def test_coding_agent_tool_tier_is_registered():
     names = {tool["name"] for tool in tools_mod.mcp_tool_list()}
     expected = {
