@@ -141,6 +141,27 @@ def test_excluded_tools_are_hidden_and_refused(router, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_excluding_a_clashing_name_keeps_the_local_tool(router, monkeypatch):
+    async def refresh(self):
+        return [tool("inkbox_schedule_add"), tool("remote_only")]
+
+    monkeypatch.setattr(remote_tools.RemoteMcp, "refresh", refresh)
+    local = [tool("inkbox_schedule_add", "Local")]
+    monkeypatch.delenv("INKBOX_REMOTE_TOOLS_EXCLUDE", raising=False)
+    plain = remote_tools.RemoteTools(router.client, "agent", "synthetic-key")
+    with pytest.raises(remote_tools.RemoteToolError, match="conflicts"):
+        asyncio.run(plain.refresh(local))
+
+    monkeypatch.setenv("INKBOX_REMOTE_TOOLS_EXCLUDE", "inkbox_schedule_add,remote_only")
+    excluding = remote_tools.RemoteTools(router.client, "agent", "synthetic-key")
+    catalog = asyncio.run(excluding.refresh(local))
+    assert [(entry["name"], entry["description"]) for entry in catalog] == [
+        ("inkbox_schedule_add", "Local")
+    ]
+    assert not excluding.routes("inkbox_schedule_add")
+    assert excluding.routes("remote_only")
+
+
 def test_legacy_contact_calls_use_same_remote_handler_and_native_identity(
     router, monkeypatch
 ):

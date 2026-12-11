@@ -42,6 +42,7 @@ class RemoteTools:
         self.remote = None
         self.cohort = None
         self.names = frozenset()
+        self.local = frozenset()
         self.excluded = frozenset(_csv_env("INKBOX_REMOTE_TOOLS_EXCLUDE"))
         self.root = (
             Path(os.getenv("INKBOX_CODEX_HOME") or Path.home() / ".inkbox-codex")
@@ -81,13 +82,12 @@ class RemoteTools:
         names = {tool["name"] for tool in catalog}
         if terminal_reply.NAME in names:
             raise RemoteToolError("A remote tool conflicts with a local delivery tool")
-        conflicts = set(names)
         catalog = [tool for tool in catalog if tool["name"] not in self.excluded]
         names -= self.excluded
         retained = []
         for tool in local:
             name = tool["name"]
-            if name in conflicts:
+            if name in names:
                 raise RemoteToolError("A remote tool conflicts with a local tool")
             replacement = COMPATIBILITY_NAMES.get(name)
             if replacement is not None:
@@ -100,6 +100,7 @@ class RemoteTools:
                 }
             retained.append(tool)
         self.names = frozenset(names)
+        self.local = frozenset(tool["name"] for tool in local)
         self.remote = remote
         self.cohort = cohort
         helpers = (
@@ -113,7 +114,7 @@ class RemoteTools:
         return self.remote is not None and (
             name in self.names
             or name in COMPATIBILITY_NAMES
-            or name in self.excluded
+            or (name in self.excluded and name not in self.local)
             or name == terminal_reply.NAME
         )
 

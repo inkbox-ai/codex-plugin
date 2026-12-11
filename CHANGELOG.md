@@ -2,7 +2,7 @@
 
 ## 0.2.49 (unreleased)
 
-- Add `INKBOX_REMOTE_TOOLS_EXCLUDE`, a comma-separated list of remote Inkbox tool names to hide. Listed tools, and compatibility names that map to them, are left out of the tool list, and calls to them are refused. Unset or empty keeps the full catalog.
+- Add `INKBOX_REMOTE_TOOLS_EXCLUDE`, a comma-separated list of remote Inkbox tool names to hide. Listed tools, and compatibility names that map to them, are left out of the tool list, and calls to them are refused. A listed name that is also a local tool hides only the remote tool: the local tool keeps working, and the name no longer conflicts with the remote catalog. Unset or empty keeps the full catalog.
 
 ## 0.2.48 (unreleased)
 
