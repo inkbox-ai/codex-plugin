@@ -11,7 +11,7 @@ from pathlib import Path
 from inkbox.remote_mcp import RemoteMcp, RemoteToolError
 
 from . import terminal_reply
-from .config import read_config
+from .config import _csv_env, read_config
 from .remote_compat import COMPATIBILITY_NAMES, compatibility_arguments
 from .turn_authority import capture, validate
 
@@ -42,6 +42,7 @@ class RemoteTools:
         self.remote = None
         self.cohort = None
         self.names = frozenset()
+        self.excluded = frozenset(_csv_env("INKBOX_REMOTE_TOOLS_EXCLUDE"))
         self.root = (
             Path(os.getenv("INKBOX_CODEX_HOME") or Path.home() / ".inkbox-codex")
             / "remote_calls"
@@ -80,10 +81,13 @@ class RemoteTools:
         names = {tool["name"] for tool in catalog}
         if terminal_reply.NAME in names:
             raise RemoteToolError("A remote tool conflicts with a local delivery tool")
+        conflicts = set(names)
+        catalog = [tool for tool in catalog if tool["name"] not in self.excluded]
+        names -= self.excluded
         retained = []
         for tool in local:
             name = tool["name"]
-            if name in names:
+            if name in conflicts:
                 raise RemoteToolError("A remote tool conflicts with a local tool")
             replacement = COMPATIBILITY_NAMES.get(name)
             if replacement is not None:
@@ -109,10 +113,13 @@ class RemoteTools:
         return self.remote is not None and (
             name in self.names
             or name in COMPATIBILITY_NAMES
+            or name in self.excluded
             or name == terminal_reply.NAME
         )
 
     async def call(self, name, arguments, metadata):
+        if COMPATIBILITY_NAMES.get(name, name) in self.excluded:
+            raise RemoteToolError(f"{name} is not available")
         thread_id, operation_id = native_identity(metadata)
         origin = capture(self.identity, read_config())
         if name == terminal_reply.NAME:

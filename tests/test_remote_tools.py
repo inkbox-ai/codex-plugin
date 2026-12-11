@@ -91,6 +91,56 @@ def test_collision_keeps_previous_generation(router, monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("configured", [None, "", " , "])
+def test_unset_exclusion_keeps_full_catalog(router, monkeypatch, configured):
+    if configured is None:
+        monkeypatch.delenv("INKBOX_REMOTE_TOOLS_EXCLUDE", raising=False)
+    else:
+        monkeypatch.setenv("INKBOX_REMOTE_TOOLS_EXCLUDE", configured)
+
+    async def refresh(self):
+        return [tool("example_dynamic"), tool("inkbox_contacts_list")]
+
+    monkeypatch.setattr(remote_tools.RemoteMcp, "refresh", refresh)
+    excluding = remote_tools.RemoteTools(router.client, "agent", "synthetic-key")
+    names = [entry["name"] for entry in asyncio.run(excluding.refresh([]))]
+    assert names == ["example_dynamic", "inkbox_contacts_list"]
+
+
+def test_excluded_tools_are_hidden_and_refused(router, monkeypatch):
+    monkeypatch.setenv(
+        "INKBOX_REMOTE_TOOLS_EXCLUDE", " example_dynamic, ,inkbox_contacts_list "
+    )
+    calls = []
+
+    async def refresh(self):
+        return [tool("example_dynamic"), tool("inkbox_contacts_list"), tool("kept")]
+
+    async def call(self, name, arguments, **kwargs):
+        calls.append(name)
+        return {"content": []}
+
+    monkeypatch.setattr(remote_tools.RemoteMcp, "refresh", refresh)
+    monkeypatch.setattr(remote_tools.RemoteMcp, "call", call)
+    excluding = remote_tools.RemoteTools(router.client, "agent", "synthetic-key")
+    metadata = {
+        "x-codex-turn-metadata": {"thread_id": "thread", "turn_id": "turn"},
+        "callId": "native-call",
+    }
+
+    async def scenario():
+        catalog = await excluding.refresh([tool("inkbox_list_contacts")])
+        assert [entry["name"] for entry in catalog] == ["kept"]
+        for name in ("example_dynamic", "inkbox_list_contacts"):
+            assert excluding.routes(name)
+            with pytest.raises(remote_tools.RemoteToolError, match="not available"):
+                await excluding.call(name, {}, metadata)
+        await excluding.call("kept", {}, metadata)
+        assert calls == ["kept"]
+
+    asyncio.run(scenario())
+
+
 def test_legacy_contact_calls_use_same_remote_handler_and_native_identity(
     router, monkeypatch
 ):

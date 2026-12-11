@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.49 (unreleased)
+
+- Add `INKBOX_REMOTE_TOOLS_EXCLUDE`, a comma-separated list of remote Inkbox tool names to hide. Listed tools, and compatibility names that map to them, are left out of the tool list, and calls to them are refused. Unset or empty keeps the full catalog.
+
 ## 0.2.48 (unreleased)
 
 - Handle `computer.created`, `computer.started`, `computer.stopped`, `computer.paused`, `computer.resumed`, `computer.failed`, and `computer.deleted` events, from a webhook subscription or as hosted deliveries. Each event runs a turn in one `computer:<computer_id>` session per computer, so repeat events for a computer share history and never enter a contact's session. Turns for one computer run in order without interrupting each other. The turn shows the event, computer id, state, failure category when present, and event time; its reply is not sent. A redelivered event runs once. Previously these events were ignored, or treated as external events when `INKBOX_EXTERNAL_EVENTS_ENABLED` was set.
