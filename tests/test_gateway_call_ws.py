@@ -2,6 +2,8 @@ import asyncio
 import json
 import types
 
+import pytest
+
 from inkbox_codex import gateway
 from inkbox_codex.config import BridgeConfig
 from inkbox_codex.gateway import _voice_consult_prompt
@@ -719,3 +721,112 @@ def test_call_ws_fallback_passes_outbound_context_to_voice_turn(monkeypatch, tmp
             "direction": "outbound",
         },
     )]
+
+
+class _RefusedResponse:
+    def __init__(self, *, status, text):
+        self.status = status
+        self.text = text
+
+
+def _allowlist_gateway(monkeypatch, fake_ws, *, realtime, allowed_users=(), allow_all=False, opened=None):
+    monkeypatch.setattr(
+        gateway, "web", types.SimpleNamespace(WebSocketResponse=lambda: fake_ws, Response=_RefusedResponse)
+    )
+    monkeypatch.setattr(gateway, "WSMsgType", types.SimpleNamespace(TEXT="text"))
+
+    async def fake_open(*, config, meta):
+        opened.append(meta)
+        return _FakeBridge()
+
+    monkeypatch.setattr(gateway, "open_inkbox_realtime_bridge", fake_open)
+    from inkbox_codex.realtime import RealtimeConfig
+
+    cfg = BridgeConfig(
+        require_signature=False,
+        realtime=RealtimeConfig(enabled=realtime, api_key="sk-x"),
+        allowed_users=list(allowed_users),
+        allow_all_users=allow_all,
+    )
+    gw = gateway.InkboxGateway(cfg)
+    session = _FakeContactSession()
+    gw.sessions = _FakeSessions(session)
+    return gw, session
+
+
+def _inbound_call(remote="+15551234567"):
+    context = {"call_id": "call-1", "direction": "inbound"}
+    if remote:
+        context["remote_phone_number"] = remote
+    return _FakeRequest(headers={"X-Call-Context": json.dumps(context)})
+
+
+def _call_messages():
+    return [
+        _FakeTextMsg('{"event":"transcript","text":"Hello there.","is_final":true}'),
+        _FakeTextMsg('{"event":"stop"}'),
+    ]
+
+
+
+@pytest.mark.parametrize("realtime", [False, True])
+@pytest.mark.parametrize("remote", ["+15551234567", ""])
+def test_inbound_call_outside_allowed_users_is_refused(monkeypatch, realtime, remote):
+    fake_ws, opened = _ScriptedWS(_call_messages()), []
+    gw, session = _allowlist_gateway(
+        monkeypatch, fake_ws, realtime=realtime, allowed_users=["+15550000000"], opened=opened
+    )
+
+    response = asyncio.run(gw._handle_call_ws(_inbound_call(remote)))
+
+    assert response.status == 403
+    assert fake_ws.prepared is False
+    assert opened == []
+    assert session.inbound == [] and session.consults == []
+
+
+@pytest.mark.parametrize("realtime", [False, True])
+def test_inbound_call_from_allowed_user_is_answered(monkeypatch, realtime):
+    fake_ws, opened = _ScriptedWS(_call_messages()), []
+    gw, session = _allowlist_gateway(
+        monkeypatch, fake_ws, realtime=realtime, allowed_users=["+15551234567"], opened=opened
+    )
+
+    asyncio.run(gw._handle_call_ws(_inbound_call()))
+
+    assert fake_ws.prepared is True
+    assert len(opened) == (1 if realtime else 0)
+    assert session.consults
+
+
+@pytest.mark.parametrize("realtime", [False, True])
+@pytest.mark.parametrize("allow_all,allowed_users", [(True, ["+15550000000"]), (False, [])])
+def test_inbound_calls_are_answered_without_an_allowlist(monkeypatch, realtime, allow_all, allowed_users):
+    fake_ws, opened = _ScriptedWS(_call_messages()), []
+    gw, session = _allowlist_gateway(
+        monkeypatch, fake_ws, realtime=realtime, allowed_users=allowed_users, allow_all=allow_all, opened=opened
+    )
+
+    asyncio.run(gw._handle_call_ws(_inbound_call()))
+
+    assert fake_ws.prepared is True
+    assert session.consults
+
+
+@pytest.mark.parametrize("realtime", [False, True])
+def test_outbound_call_is_answered_when_callee_is_not_allowed(monkeypatch, tmp_path, realtime):
+    monkeypatch.setenv("INKBOX_CODEX_HOME", str(tmp_path))
+    token = _write_context(tmp_path)
+    fake_ws, opened = _ScriptedWS(_call_messages()), []
+    gw, _session = _allowlist_gateway(
+        monkeypatch, fake_ws, realtime=realtime, allowed_users=["+15550000000"], opened=opened
+    )
+    request = _FakeRequest(
+        headers={"X-Call-Context": '{"call_id":"call-1","direction":"inbound"}'},
+        query={"context_token": token},
+    )
+
+    asyncio.run(gw._handle_call_ws(request))
+
+    assert fake_ws.prepared is True
+    assert len(opened) == (1 if realtime else 0)

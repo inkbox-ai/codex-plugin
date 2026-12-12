@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 try:
-    from . import managed_work
+    from . import managed_work, turn_report
     from .codex_client import CodexAppServerClient, CodexAppServerError, CodexTurnFailed, CodexTurnResult
     from .companion import same_author
     from .elicitation import elicitation_response, format_elicitation, is_approval
@@ -45,6 +45,7 @@ try:
     from .prompts import build_channel_prompt, frame_inbound, mentions_agent
 except ImportError:  # pragma: no cover - direct local import/test fallback
     import managed_work
+    import turn_report
     from codex_client import CodexAppServerClient, CodexAppServerError, CodexTurnFailed, CodexTurnResult
     from companion import same_author
     from elicitation import elicitation_response, format_elicitation, is_approval
@@ -1124,15 +1125,7 @@ class ContactSession:
                     continue
                 logger.exception("[session %s] turn failed", self.chat_id)
                 try:
-                    message = str(exc)
-                    if "did not finish within" in message:
-                        await self._reply(f"Sorry — {message}", turn=turn)
-                    else:
-                        await self._reply(
-                            "Sorry — I hit an error while working on that and had to stop. "
-                            "Try sending it again.",
-                            turn=turn,
-                        )
+                    await self._reply(turn_report.failure_reply(exc), turn=turn)
                 except Exception:
                     logger.exception("[session %s] could not send the error notice", self.chat_id)
             except asyncio.CancelledError:
