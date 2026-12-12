@@ -32,7 +32,3 @@ markers = [
 [build-system]
 requires = ["setuptools==80.9.0"]
 build-backend = "setuptools.build_meta"
-
-[tool.uv.sources]
-# Replaced by the released inkbox version before merge.
-inkbox = { git = "https://github.com/inkbox-ai/inkbox.git", rev = "79409bb0b02970aa1fde26552122d41b618255d8", subdirectory = "sdk/python" }
