@@ -76,7 +76,7 @@ try:
         release_a2a_progress_gate,
         try_acquire_a2a_progress_gate,
     )
-    from . import managed_work
+    from . import managed_work, turn_report
     from .config import (
         DEFAULT_WEBHOOK_PATH,
         INKBOX_WS_PATH,
@@ -108,6 +108,7 @@ try:
     from .webhook_providers import match_provider
 except ImportError:  # pragma: no cover - direct local import/test fallback
     import managed_work
+    import turn_report
     from a2a_progress import (
         A2A_PROGRESS_MAX_IDENTIFIERS,
         build_progress_update,
@@ -1067,7 +1068,7 @@ class InkboxGateway:
         if not AIOHTTP_AVAILABLE:
             raise RuntimeError("aiohttp is not installed; run: pip install aiohttp")
         if not INKBOX_AVAILABLE:
-            raise RuntimeError("inkbox SDK is not installed; run: uv pip install 'inkbox>=0.7.44,<1.0.0'")
+            raise RuntimeError("inkbox SDK is not installed; run: uv pip install 'inkbox>=0.7.54,<1.0.0'")
         if not self.cfg.api_key or not self.cfg.identity:
             raise RuntimeError("INKBOX_API_KEY and INKBOX_IDENTITY must be set (see README)")
         if self.cfg.voice_stack_invalid_value:
@@ -2513,6 +2514,11 @@ class InkboxGateway:
         call_id = str(call.get("id") or "").strip()
         if not call_id:
             return web.json_response({"ok": True, "ignored": "missing_call_id"})
+        if str(call.get("direction") or "inbound") != "outbound" and not self._sender_allowed(
+            str(call.get("remote_phone_number") or "").strip()
+        ):
+            logger.info("[bridge] hosted call ignored: call_id=%s caller is not in INKBOX_ALLOWED_USERS", call_id)
+            return web.json_response({"ok": True, "ignored": "sender-not-allowed"})
         existing = self._read_hosted_call_registry().get(call_id)
         state = str(existing.get("state") or "") if isinstance(existing, dict) else ""
         same_owner_inflight = (
@@ -3711,9 +3717,11 @@ class InkboxGateway:
             if state in A2A_SETTLED_STATES:
                 self._write_a2a_registry(registry_key, data, "finalized")
             raise
-        except Exception:
+        except Exception as exc:
             logger.exception("[bridge] A2A turn failed: %s", task_id)
-            await self._fail_a2a_turn(task_id, registry_key, data)
+            await self._fail_a2a_turn(
+                task_id, registry_key, data, turn_report.refusal_reply(exc) or A2A_TURN_FAILED_REASON
+            )
         finally:
             await self._stop_a2a_progress(task_id, registry_key)
 
@@ -3722,6 +3730,7 @@ class InkboxGateway:
         task_id: str,
         registry_key: str,
         data: Dict[str, Any],
+        reason: str = A2A_TURN_FAILED_REASON,
     ) -> None:
         message_id = str(data.get("message_id") or "")
         for delay in (0.0, *A2A_FAIL_RETRY_DELAYS):
@@ -3740,7 +3749,7 @@ class InkboxGateway:
                             self._identity.a2a_reply,
                             task_id,
                             intent="fail",
-                            text=A2A_TURN_FAILED_REASON,
+                            text=reason,
                         )
                     # Fence only after success so catch-up can still retry an unsent failure.
                     fence_a2a_progress(task_id, message_id)
@@ -5341,6 +5350,9 @@ class InkboxGateway:
                     )
             except Exception as exc:
                 logger.warning("[bridge] call lookup failed for call_id=%s: %s", call_id, exc)
+        if direction != "outbound" and not self._sender_allowed(remote):
+            logger.info("[bridge] inbound call refused: call_id=%s caller is not in INKBOX_ALLOWED_USERS", call_id)
+            return web.Response(status=403, text="caller not permitted")
         contact = await self._resolve_call_contact(call_context, remote)
         call_contacts = call_context.get("contacts") or call_context.get("contact_list") or []
         if isinstance(call_contacts, dict):

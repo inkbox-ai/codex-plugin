@@ -1095,3 +1095,76 @@ def test_run_external_timeout_drops_a_still_queued_turn():
         assert len(texts) == 1
 
     asyncio.run(scenario())
+
+
+REFUSALS = {
+    "included_credits_unavailable": (402, "payment required"),
+    "included_credits_exhausted": (402, "payment required"),
+    "spending_limit_reached": (402, "payment required"),
+    "model_capacity_reserved": (429, "model capacity reserved"),
+    "customer_model_key_rejected": (401, "model key invalid"),
+    "customer_credits_exhausted": (402, "payment required"),
+}
+
+
+def refused_turn(reason):
+    from inkbox_codex.codex_client import CodexTurnFailed
+
+    status, label = REFUSALS[reason]
+    body = json.dumps({"error": {"code": label.replace(" ", "_"), "reason": reason,
+                                 "message": f"{label}: {reason}", "type": "invalid_request_error"}})
+    return CodexTurnFailed({
+        "message": f"unexpected status {status}: {body}, url: http://127.0.0.1:8080/v1/responses",
+        "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": status}},
+        "additionalDetails": None,
+    })
+
+
+def failed_reply(error):
+    async def scenario():
+        sent = []
+        session = make_session(sent)
+
+        class Client:
+            thread_id = "codex-thread"
+
+            async def run(self, _text):
+                raise error
+
+        session._client = Client()
+        await session.handle_inbound("Hello", "sms", {"sender": "+15550000001"})
+        await session._worker
+        return [item[1] for item in sent]
+
+    return asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reason", list(REFUSALS))
+def test_refused_model_call_sends_the_canonical_reply(reason):
+    from inkbox.model_refusals import MODEL_REFUSAL_REPLIES
+
+    assert failed_reply(refused_turn(reason)) == [MODEL_REFUSAL_REPLIES[reason]]
+
+
+@pytest.mark.parametrize("error", [
+    "rate limit",
+    "outage",
+    "timeout",
+])
+def test_other_failures_send_the_generic_reply_without_error_text(error):
+    from inkbox_codex.codex_client import CodexTurnFailed
+
+    failure = {
+        "rate limit": CodexTurnFailed({
+            "message": 'exceeded retry limit, last status: 429 Too Many Requests, request id: req-secret-123',
+            "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 429}},
+        }),
+        "outage": CodexTurnFailed({
+            "message": 'unexpected status 503: {"error":{"message":"upstream provider overloaded"}}',
+            "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": 503}},
+        }),
+        "timeout": CodexAppServerError("Codex did not finish within 600s, so I restarted it."),
+    }[error]
+    replies = failed_reply(failure)
+    assert replies == ["Sorry, I hit an error while working on that and had to stop. Try sending it again."]
+    assert "req-secret" not in replies[0] and "overloaded" not in replies[0] and "600s" not in replies[0]

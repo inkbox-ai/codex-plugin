@@ -13,6 +13,7 @@ import traceback
 ENV = "INKBOX_TURN_REPORT_SOCKET"
 LIMIT = 65536
 PAYMENT_REQUIRED = re.compile(r"payment[ _]required", re.IGNORECASE)
+GENERIC_FAILURE_REPLY = "Sorry, I hit an error while working on that and had to stop. Try sending it again."
 
 logger = logging.getLogger(__name__)
 _tail: collections.deque[str] = collections.deque(maxlen=50)
@@ -54,14 +55,31 @@ def reason_for(error: BaseException | None) -> str | None:
     return "internal_error"
 
 
+def refusal_reply(error: BaseException) -> str | None:
+    """The Inkbox reply for a model call refused for an account reason, or None."""
+    from inkbox.model_refusals import refusal_reply as reply
+    return reply(str(error))
+
+
+def failure_reply(error: BaseException) -> str:
+    """The reply for a failed turn. Never includes the error text itself."""
+    return refusal_reply(error) or GENERIC_FAILURE_REPLY
+
+
 def _details(detail):
+    from inkbox.model_refusals import refusal_reason
+
     from .managed_chat import failure_code
     info = detail.get("codexErrorInfo") if isinstance(detail, dict) else None
     status = None
     if isinstance(info, dict) and len(info) == 1:
         (info, extra), = info.items()
         status = extra.get("httpStatusCode") if isinstance(extra, dict) else None
-    return info, status, failure_code(detail)
+    refused = refusal_reason(str(detail))
+    if refused == "customer_model_key_rejected":
+        return info, status, "model_key_invalid"
+    # Every other refusal is an account limit, handled like exhausted credits.
+    return info, status, "included_credits_exhausted" if refused else failure_code(detail)
 
 
 def _payment_required(status, detail) -> bool:

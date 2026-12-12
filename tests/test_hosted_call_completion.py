@@ -1011,3 +1011,48 @@ def test_managed_startup_does_not_replay_uncertain_call_followups(tmp_path, monk
         await gateway._recover_hosted_call_completions()
         assert not session.prompts
     asyncio.run(scenario())
+
+
+def _inbound_payload(remote="+12025550142"):
+    payload = _payload()
+    payload["data"]["call"]["direction"] = "inbound"
+    payload["data"]["call"]["remote_phone_number"] = remote
+    return payload
+
+
+def _allowlisted_gateway(tmp_path, monkeypatch, session, allowed_users):
+    gateway = _gateway(tmp_path, monkeypatch, session)
+    gateway.cfg.allowed_users = allowed_users
+    gateway.cfg.allow_all_users = False
+    return gateway
+
+
+def test_hosted_completion_skips_inbound_caller_outside_allowed_users(tmp_path, monkeypatch):
+    async def scenario():
+        session = _Session()
+        gateway = _allowlisted_gateway(tmp_path, monkeypatch, session, ["+15550000000"])
+        for payload in (_inbound_payload(), _inbound_payload(remote="")):
+            response = await gateway._on_hosted_call_ended(payload)
+            assert json.loads(response.text)["ignored"] == "sender-not-allowed"
+        await _drain(gateway)
+        assert session.prompts == []
+        assert not gateway._hosted_call_registry_path.exists()
+
+    asyncio.run(scenario())
+
+
+def test_hosted_completion_runs_for_allowed_inbound_and_any_outbound(tmp_path, monkeypatch):
+    async def scenario():
+        session = _Session(results=[_sms_result(), _sms_result()])
+        gateway = _allowlisted_gateway(tmp_path, monkeypatch, session, ["+12025550142"])
+        await gateway._on_hosted_call_ended(_inbound_payload())
+        await _drain(gateway)
+        assert len(session.prompts) == 1
+
+        other = _Session()
+        outbound = _allowlisted_gateway(tmp_path / "outbound", monkeypatch, other, ["+15550000000"])
+        await outbound._on_hosted_call_ended(_payload())
+        await _drain(outbound)
+        assert len(other.prompts) == 1
+
+    asyncio.run(scenario())

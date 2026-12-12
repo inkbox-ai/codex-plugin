@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.49 (unreleased)
+
+### Added
+
+- Add `INKBOX_REMOTE_TOOLS_EXCLUDE`, a comma-separated list of remote Inkbox tool names to hide. Listed tools, and compatibility names that map to them, are left out of the tool list, and calls to them are refused. A listed name that is also a local tool hides only the remote tool: the local tool keeps working, and the name no longer conflicts with the remote catalog. Unset or empty keeps the full catalog.
+
+### Changed
+
+- When Inkbox refuses a model call for an account reason (`included_credits_unavailable`, `included_credits_exhausted`, `spending_limit_reached`, `model_capacity_reserved`, `customer_model_key_rejected` or `customer_credits_exhausted`), reply with the matching message from the Inkbox SDK, telling the sender the agent can't reply and what its owner needs to do. Hosted deliveries refused this way are recorded as `model_auth_failed` (rejected key) or `model_quota_exceeded` (every other reason).
+- A failed turn's reply no longer includes the error text. Other failures, including timeouts, get the generic "Sorry, I hit an error while working on that and had to stop. Try sending it again."
+- An inbound A2A task whose model call Inkbox refused for one of those account reasons fails with the matching SDK message instead of the generic reason. Other failures keep the generic reason.
+- Require Inkbox SDK 0.7.54.
+
+### Fixed
+
+- Inbound calls now honor the inbound allowlist. When `INKBOX_ALLOWED_USERS` is set and `INKBOX_ALLOW_ALL_USERS` is not, an inbound call from a number outside the list is refused before it is answered, and a caller with no number is refused. Post-call work for a Voice AI call from such a caller is skipped. Outbound calls, and deployments without the allowlist, are unchanged. Thanks to Jay Joshi for the report that led to this fix.
+
 ## 0.2.48 (unreleased)
 
 - Handle `computer.created`, `computer.started`, `computer.stopped`, `computer.paused`, `computer.resumed`, `computer.failed`, and `computer.deleted` events, from a webhook subscription or as hosted deliveries. Each event runs a turn in one `computer:<computer_id>` session per computer, so repeat events for a computer share history and never enter a contact's session. Turns for one computer run in order without interrupting each other. The turn shows the event, computer id, state, failure category when present, and event time; its reply is not sent. A redelivered event runs once. Previously these events were ignored, or treated as external events when `INKBOX_EXTERNAL_EVENTS_ENABLED` was set.

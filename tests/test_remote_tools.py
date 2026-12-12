@@ -91,6 +91,77 @@ def test_collision_keeps_previous_generation(router, monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("configured", [None, "", " , "])
+def test_unset_exclusion_keeps_full_catalog(router, monkeypatch, configured):
+    if configured is None:
+        monkeypatch.delenv("INKBOX_REMOTE_TOOLS_EXCLUDE", raising=False)
+    else:
+        monkeypatch.setenv("INKBOX_REMOTE_TOOLS_EXCLUDE", configured)
+
+    async def refresh(self):
+        return [tool("example_dynamic"), tool("inkbox_contacts_list")]
+
+    monkeypatch.setattr(remote_tools.RemoteMcp, "refresh", refresh)
+    excluding = remote_tools.RemoteTools(router.client, "agent", "synthetic-key")
+    names = [entry["name"] for entry in asyncio.run(excluding.refresh([]))]
+    assert names == ["example_dynamic", "inkbox_contacts_list"]
+
+
+def test_excluded_tools_are_hidden_and_refused(router, monkeypatch):
+    monkeypatch.setenv(
+        "INKBOX_REMOTE_TOOLS_EXCLUDE", " example_dynamic, ,inkbox_contacts_list "
+    )
+    calls = []
+
+    async def refresh(self):
+        return [tool("example_dynamic"), tool("inkbox_contacts_list"), tool("kept")]
+
+    async def call(self, name, arguments, **kwargs):
+        calls.append(name)
+        return {"content": []}
+
+    monkeypatch.setattr(remote_tools.RemoteMcp, "refresh", refresh)
+    monkeypatch.setattr(remote_tools.RemoteMcp, "call", call)
+    excluding = remote_tools.RemoteTools(router.client, "agent", "synthetic-key")
+    metadata = {
+        "x-codex-turn-metadata": {"thread_id": "thread", "turn_id": "turn"},
+        "callId": "native-call",
+    }
+
+    async def scenario():
+        catalog = await excluding.refresh([tool("inkbox_list_contacts")])
+        assert [entry["name"] for entry in catalog] == ["kept"]
+        for name in ("example_dynamic", "inkbox_list_contacts"):
+            assert excluding.routes(name)
+            with pytest.raises(remote_tools.RemoteToolError, match="not available"):
+                await excluding.call(name, {}, metadata)
+        await excluding.call("kept", {}, metadata)
+        assert calls == ["kept"]
+
+    asyncio.run(scenario())
+
+
+def test_excluding_a_clashing_name_keeps_the_local_tool(router, monkeypatch):
+    async def refresh(self):
+        return [tool("inkbox_schedule_add"), tool("remote_only")]
+
+    monkeypatch.setattr(remote_tools.RemoteMcp, "refresh", refresh)
+    local = [tool("inkbox_schedule_add", "Local")]
+    monkeypatch.delenv("INKBOX_REMOTE_TOOLS_EXCLUDE", raising=False)
+    plain = remote_tools.RemoteTools(router.client, "agent", "synthetic-key")
+    with pytest.raises(remote_tools.RemoteToolError, match="conflicts"):
+        asyncio.run(plain.refresh(local))
+
+    monkeypatch.setenv("INKBOX_REMOTE_TOOLS_EXCLUDE", "inkbox_schedule_add,remote_only")
+    excluding = remote_tools.RemoteTools(router.client, "agent", "synthetic-key")
+    catalog = asyncio.run(excluding.refresh(local))
+    assert [(entry["name"], entry["description"]) for entry in catalog] == [
+        ("inkbox_schedule_add", "Local")
+    ]
+    assert not excluding.routes("inkbox_schedule_add")
+    assert excluding.routes("remote_only")
+
+
 def test_legacy_contact_calls_use_same_remote_handler_and_native_identity(
     router, monkeypatch
 ):

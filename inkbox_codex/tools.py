@@ -1957,6 +1957,10 @@ def build_inkbox_mcp_server_config(cfg: Any, *, whatsapp_configured: bool = Fals
     home = os.getenv("INKBOX_CODEX_HOME") or ""
     if home:
         env["INKBOX_CODEX_HOME"] = home
+    # Codex starts MCP servers with a cleared environment; the remote catalog is filtered in the child.
+    excluded = os.getenv("INKBOX_REMOTE_TOOLS_EXCLUDE") or ""
+    if excluded:
+        env["INKBOX_REMOTE_TOOLS_EXCLUDE"] = excluded
     server = {
         "enabled": True,
         "required": True,
