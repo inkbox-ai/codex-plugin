@@ -1931,3 +1931,84 @@ def test_hosted_startup_does_not_discover_unadmitted_tasks(monkeypatch):
         raise AssertionError('Hosted work must come through durable admission')
     gateway._read_a2a_registry = forbidden
     asyncio.run(gateway._catch_up_a2a_tasks())
+
+
+REFUSALS = {
+    "included_credits_unavailable": (402, "payment required"),
+    "included_credits_exhausted": (402, "payment required"),
+    "spending_limit_reached": (402, "payment required"),
+    "model_capacity_reserved": (429, "model capacity reserved"),
+    "customer_model_key_rejected": (401, "model key invalid"),
+    "customer_credits_exhausted": (402, "payment required"),
+}
+
+
+def _refused_turn(reason):
+    from inkbox_codex.codex_client import CodexTurnFailed
+
+    status, label = REFUSALS[reason]
+    body = json.dumps({"error": {"code": label.replace(" ", "_"), "reason": reason,
+                                 "message": f"{label}: {reason}", "type": "invalid_request_error"}})
+    return CodexTurnFailed({
+        "message": f"unexpected status {status}: {body}, url: http://127.0.0.1:8080/v1/responses",
+        "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": status}},
+    })
+
+
+def _failed_a2a_reply(tmp_path, monkeypatch, error):
+    from inkbox_codex.sessions import ContactSession
+
+    async def inline(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(gateway_mod.asyncio, "to_thread", inline)
+    gateway = _gateway(tmp_path)
+
+    async def send(*_args):
+        raise AssertionError("A2A failures are not sent as channel replies")
+
+    session = ContactSession(
+        chat_id="a2a:identity-1:context-1",
+        cfg=BridgeConfig(permission_timeout_s=2.0, project_dir="/tmp"),
+        send_fn=send,
+        mcp_server_config={},
+        identity_info={"handle": "agent", "email": "", "phone": ""},
+    )
+
+    class Client:
+        thread_id = "codex-thread"
+
+        async def run(self, _text, **_kwargs):
+            raise error
+
+    session._client = Client()
+    gateway.sessions.session = session
+
+    async def scenario():
+        await gateway._on_a2a_event(_event())
+        await asyncio.gather(*gateway._a2a_jobs["task-1"])
+
+    asyncio.run(scenario())
+    return [kwargs for _task_id, kwargs in gateway.replies if kwargs["intent"] == "fail"]
+
+
+@pytest.mark.parametrize("reason", list(REFUSALS))
+def test_refused_a2a_turn_fails_task_with_the_refusal_text(tmp_path, monkeypatch, reason):
+    from inkbox.model_refusals import MODEL_REFUSAL_REPLIES
+
+    fails = _failed_a2a_reply(tmp_path, monkeypatch, _refused_turn(reason))
+
+    assert fails == [{"intent": "fail", "text": MODEL_REFUSAL_REPLIES[reason]}]
+
+
+def test_other_model_failure_fails_a2a_task_with_generic_reason(tmp_path, monkeypatch):
+    from inkbox_codex.codex_client import CodexTurnFailed
+
+    error = CodexTurnFailed({
+        "message": "exceeded retry limit, last status: 429 Too Many Requests",
+        "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 429}},
+    })
+
+    fails = _failed_a2a_reply(tmp_path, monkeypatch, error)
+
+    assert fails == [{"intent": "fail", "text": gateway_mod.A2A_TURN_FAILED_REASON}]

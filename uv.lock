@@ -451,7 +451,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
     { name = "audioop-lts", marker = "python_full_version >= '3.13'", specifier = ">=0.2.1" },
     { name = "croniter", specifier = ">=6.2,<7" },
-    { name = "inkbox", git = "https://github.com/inkbox-ai/inkbox.git?subdirectory=sdk%2Fpython&rev=206d3e19a58bdf1a7a5e2dc74584e6f911322779" },
+    { name = "inkbox", git = "https://github.com/inkbox-ai/inkbox.git?subdirectory=sdk%2Fpython&rev=79409bb0b02970aa1fde26552122d41b618255d8" },
     { name = "segno", specifier = ">=1.5" },
     { name = "tzdata", specifier = ">=2025.1" },
 ]
@@ -722,7 +722,7 @@ wheels = [
 [[package]]
 name = "inkbox"
 version = "0.7.54"
-source = { git = "https://github.com/inkbox-ai/inkbox.git?subdirectory=sdk%2Fpython&rev=206d3e19a58bdf1a7a5e2dc74584e6f911322779#206d3e19a58bdf1a7a5e2dc74584e6f911322779" }
+source = { git = "https://github.com/inkbox-ai/inkbox.git?subdirectory=sdk%2Fpython&rev=79409bb0b02970aa1fde26552122d41b618255d8#79409bb0b02970aa1fde26552122d41b618255d8" }
 dependencies = [
     { name = "argon2-cffi" },
     { name = "certifi" },

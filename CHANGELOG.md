@@ -10,6 +10,7 @@
 
 - When Inkbox refuses a model call for an account reason (`included_credits_unavailable`, `included_credits_exhausted`, `spending_limit_reached`, `model_capacity_reserved`, `customer_model_key_rejected` or `customer_credits_exhausted`), reply with the matching message from the Inkbox SDK, telling the sender the agent can't reply and what its owner needs to do. Hosted deliveries refused this way are recorded as `model_auth_failed` (rejected key) or `model_quota_exceeded` (every other reason).
 - A failed turn's reply no longer includes the error text. Other failures, including timeouts, get the generic "Sorry, I hit an error while working on that and had to stop. Try sending it again."
+- An inbound A2A task whose model call Inkbox refused for one of those account reasons fails with the matching SDK message instead of the generic reason. Other failures keep the generic reason.
 - Require Inkbox SDK 0.7.54.
 
 ### Fixed

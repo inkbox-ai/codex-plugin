@@ -55,10 +55,15 @@ def reason_for(error: BaseException | None) -> str | None:
     return "internal_error"
 
 
+def refusal_reply(error: BaseException) -> str | None:
+    """The Inkbox reply for a model call refused for an account reason, or None."""
+    from inkbox.model_refusals import refusal_reply as reply
+    return reply(str(error))
+
+
 def failure_reply(error: BaseException) -> str:
     """The reply for a failed turn. Never includes the error text itself."""
-    from inkbox.model_refusals import refusal_reply
-    return refusal_reply(str(error)) or GENERIC_FAILURE_REPLY
+    return refusal_reply(error) or GENERIC_FAILURE_REPLY
 
 
 def _details(detail):
