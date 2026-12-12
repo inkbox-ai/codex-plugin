@@ -2513,6 +2513,11 @@ class InkboxGateway:
         call_id = str(call.get("id") or "").strip()
         if not call_id:
             return web.json_response({"ok": True, "ignored": "missing_call_id"})
+        if str(call.get("direction") or "inbound") != "outbound" and not self._sender_allowed(
+            str(call.get("remote_phone_number") or "").strip()
+        ):
+            logger.info("[bridge] hosted call ignored: call_id=%s caller is not in INKBOX_ALLOWED_USERS", call_id)
+            return web.json_response({"ok": True, "ignored": "sender-not-allowed"})
         existing = self._read_hosted_call_registry().get(call_id)
         state = str(existing.get("state") or "") if isinstance(existing, dict) else ""
         same_owner_inflight = (
@@ -5341,6 +5346,9 @@ class InkboxGateway:
                     )
             except Exception as exc:
                 logger.warning("[bridge] call lookup failed for call_id=%s: %s", call_id, exc)
+        if direction != "outbound" and not self._sender_allowed(remote):
+            logger.info("[bridge] inbound call refused: call_id=%s caller is not in INKBOX_ALLOWED_USERS", call_id)
+            return web.Response(status=403, text="caller not permitted")
         contact = await self._resolve_call_contact(call_context, remote)
         call_contacts = call_context.get("contacts") or call_context.get("contact_list") or []
         if isinstance(call_contacts, dict):
