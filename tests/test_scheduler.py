@@ -165,7 +165,10 @@ def test_failed_tool_is_not_hidden_by_completed_assistant_response(environment):
         cfg, store, clock = environment
         job = add_job(store, clock)
         clients = ClientFactory()
-        clients.tool_calls = [SimpleNamespace(status='failed')]
+        clients.tool_calls = [
+            SimpleNamespace(name='inkbox_email_send', status='completed'),
+            SimpleNamespace(name='inkbox_a2a_complete', status='failed'),
+        ]
         scheduler = Scheduler(cfg, store=store, client_factory=clients, clock=clock)
         try:
             clock.value += 60
@@ -306,6 +309,7 @@ def test_scheduled_process_has_no_inherited_conversation_or_delivery_target(envi
             options = clients.clients[0].options
             process_env = options["process_env"]
             assert not any(key.startswith(("INKBOX_CODEX_CHAT_", "INKBOX_CODEX_TURN_")) for key in process_env)
+            assert "reply in this chat, give it in your final response" in options["developer_instructions"]
             assert process_env["INKBOX_SCHEDULE_JOB_ID"] == job["id"]
             assert process_env["INKBOX_SCHEDULE_RUN_ID"] == store.runs(job["id"])[0]["id"]
             assert options["mcp_server_config"]["env"]["INKBOX_CODEX_CHAT_ID"] == ""

@@ -16,11 +16,11 @@ except ImportError:  # pragma: no cover - surfaced through initialize/tools call
 try:
     from . import __version__
     from .config import inkbox_client_kwargs
-    from .tools import call_inkbox_tool, mcp_tool_list
+    from .tools import INBOUND_A2A_INTENTS, call_inkbox_tool, mcp_tool_list
     from .turn_authority import mcp_request
 except ImportError:  # pragma: no cover - direct local import/test fallback
     from config import inkbox_client_kwargs
-    from tools import call_inkbox_tool, mcp_tool_list
+    from tools import INBOUND_A2A_INTENTS, call_inkbox_tool, mcp_tool_list
     from inkbox_codex.turn_authority import mcp_request
 
     from inkbox_codex import __version__
@@ -90,6 +90,10 @@ class InkboxMcpServer:
                     from .remote_tools import RemoteTools
                     self._remote_tools = RemoteTools(self._inkbox(), self.identity, self.api_key)
                 catalog = await self._remote_tools.refresh(catalog)
+            # A scheduled run has no inbound task to complete. Trying to complete
+            # one can fail the run even after a successful send.
+            if os.getenv("INKBOX_SCHEDULE_JOB_ID"):
+                catalog = [tool for tool in catalog if tool["name"] not in INBOUND_A2A_INTENTS]
             return _response(message_id, {"tools": catalog})
 
         if method == "tools/call":

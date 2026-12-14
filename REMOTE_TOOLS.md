@@ -32,6 +32,11 @@ uncertain helper call must be reconciled with the same text and operation; a
 pre-execution rejection still allows a later reply. Other channel-specific reply
 helpers retain their existing receipts and delivery behavior.
 
+Scheduled tasks have no incoming message or agent task. They omit
+`inkbox_reply_current`, `inkbox_a2a_complete`, `inkbox_a2a_ask_caller`, and
+`inkbox_a2a_fail`. For a reply in the scheduled task's own chat, use the final
+assistant response. Explicit sends and outbound delegation remain available.
+
 Call histories live under the plugin's private state directory, scoped to origin,
 identity and session. Each session has a bounded history. Retire its history only
 when the native session and any outstanding delivery have been retired; deleting
