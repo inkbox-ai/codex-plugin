@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.50 (unreleased)
+
+### Fixed
+
+- Hide `inkbox_reply_current` during scheduled tasks because they have no incoming message to reply to.
+
 ## 0.2.49 (unreleased)
 
 ### Added
