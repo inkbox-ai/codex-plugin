@@ -22,6 +22,21 @@ def router(tmp_path, monkeypatch):
     return remote_tools.RemoteTools(client, "agent", "synthetic-key")
 
 
+@pytest.mark.parametrize("reply_capability", ["inkbox_email_reply", "inkbox_text_send"])
+def test_scheduled_tasks_keep_send_tools_without_reply_current(router, monkeypatch, reply_capability):
+    async def refresh(self):
+        return [tool(reply_capability), tool("inkbox_email_send")]
+
+    monkeypatch.setattr(remote_tools.RemoteMcp, "refresh", refresh)
+    monkeypatch.delenv("INKBOX_SCHEDULE_JOB_ID", raising=False)
+    ordinary = asyncio.run(router.refresh([]))
+    assert "inkbox_reply_current" in {item["name"] for item in ordinary}
+
+    monkeypatch.setenv("INKBOX_SCHEDULE_JOB_ID", "scheduled-job")
+    scheduled = asyncio.run(router.refresh([]))
+    assert {item["name"] for item in scheduled} == {reply_capability, "inkbox_email_send"}
+
+
 def test_claimed_catalog_changes_without_package_updates(router, monkeypatch):
     catalog = [tool()]
 

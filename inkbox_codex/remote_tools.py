@@ -103,9 +103,11 @@ class RemoteTools:
         self.local = frozenset(tool["name"] for tool in local)
         self.remote = remote
         self.cohort = cohort
+        # Scheduled tasks have no incoming message to reply to. Trying to reply
+        # can mark the whole task failed even after its email was delivered.
         helpers = (
             [terminal_reply.DESCRIPTOR]
-            if names & {"inkbox_email_reply", "inkbox_text_send"}
+            if not os.getenv("INKBOX_SCHEDULE_JOB_ID") and names & {"inkbox_email_reply", "inkbox_text_send"}
             else []
         )
         return catalog + retained + helpers
