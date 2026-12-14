@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.51 (unreleased)
+
+### Fixed
+
+- Keep scheduled tasks from trying to complete an incoming agent task when asked to reply in chat.
+
 ## 0.2.50 (unreleased)
 
 ### Fixed

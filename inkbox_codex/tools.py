@@ -116,6 +116,13 @@ def _identity_can_start_imessage_conversations(identity: Any) -> bool:
     number_type = number.get("type") if isinstance(number, dict) else getattr(number, "type", None)
     number_type = getattr(number_type, "value", number_type)
     return str(number_type or "").strip().lower() == "dedicated_outbound"
+
+
+INBOUND_A2A_INTENTS = {
+    "inkbox_a2a_complete": "complete",
+    "inkbox_a2a_ask_caller": "ask_caller",
+    "inkbox_a2a_fail": "fail",
+}
 A2A_TURN_CONTEXT: ContextVar[Dict[str, Any] | None] = ContextVar(
     "inkbox_codex_a2a_turn",
     default=None,
@@ -1696,11 +1703,7 @@ async def call_inkbox_tool(client: Any, identity_handle: str, name: str, args: D
             finally:
                 a2a.close()
 
-        if name in {
-            "inkbox_a2a_complete",
-            "inkbox_a2a_ask_caller",
-            "inkbox_a2a_fail",
-        }:
+        if name in INBOUND_A2A_INTENTS:
             context = A2A_TURN_CONTEXT.get()
             context_path = None
             if context is None:
@@ -1716,11 +1719,7 @@ async def call_inkbox_tool(client: Any, identity_handle: str, name: str, args: D
                 raise RuntimeError(
                     "This tool is only available during an inbound A2A task"
                 )
-            intent = {
-                "inkbox_a2a_complete": "complete",
-                "inkbox_a2a_ask_caller": "ask_caller",
-                "inkbox_a2a_fail": "fail",
-            }[name]
+            intent = INBOUND_A2A_INTENTS[name]
             text = str(args["reason"] if name == "inkbox_a2a_fail" else args["text"])
             task_id = str(context["task_id"])
             gate = acquire_a2a_progress_gate(task_id)

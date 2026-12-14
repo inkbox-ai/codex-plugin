@@ -37,6 +37,37 @@ def test_scheduled_tasks_keep_send_tools_without_reply_current(router, monkeypat
     assert {item["name"] for item in scheduled} == {reply_capability, "inkbox_email_send"}
 
 
+@pytest.mark.parametrize("claimed", [True, False])
+def test_scheduled_stdio_catalog_omits_only_inbound_helpers(router, monkeypatch, claimed):
+    from inkbox_codex.mcp_stdio import InkboxMcpServer
+
+    async def refresh(self):
+        return [tool("inkbox_email_reply"), tool("inkbox_email_send")]
+
+    monkeypatch.setattr(remote_tools.RemoteMcp, "refresh", refresh)
+    if not claimed:
+        router.client.whoami = lambda: SimpleNamespace(auth_subtype="api_key.agent_scoped.unclaimed")
+
+    def names():
+        server = InkboxMcpServer()
+        server.api_key, server.identity, server._client = router.api_key, router.identity, router.client
+        response = asyncio.run(server.handle({"id": 1, "method": "tools/list"}))
+        return {item["name"] for item in response["result"]["tools"]}
+
+    monkeypatch.delenv("INKBOX_SCHEDULE_JOB_ID", raising=False)
+    ordinary = names()
+    inbound = {"inkbox_a2a_complete", "inkbox_a2a_ask_caller", "inkbox_a2a_fail"}
+    if claimed:
+        inbound.add("inkbox_reply_current")
+    assert inbound <= ordinary
+
+    monkeypatch.setenv("INKBOX_SCHEDULE_JOB_ID", "scheduled-job")
+    scheduled = names()
+    assert scheduled == ordinary - inbound
+    assert {"inkbox_a2a_call", "inkbox_a2a_check", "inkbox_a2a_reply", "inkbox_schedule_decide"} <= scheduled
+    assert ("inkbox_email_send" if claimed else "inkbox_send_email") in scheduled
+
+
 def test_claimed_catalog_changes_without_package_updates(router, monkeypatch):
     catalog = [tool()]
 
