@@ -9,7 +9,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .schedules import OccurrenceRejected, ScheduleStore, schedule_path
+from .schedules import SCHEDULE_TOOL_FAILURE, OccurrenceRejected, ScheduleStore, schedule_path
 
 
 def json_response(value, **kwargs):
@@ -18,6 +18,17 @@ def json_response(value, **kwargs):
     if len(body.encode()) > 65536:
         raise RuntimeError("Control response exceeds capacity")
     return web.Response(text=body, content_type="application/json", **kwargs)
+
+
+def _schedule_status(receipt):
+    """Expose only a known failure category from the durable execution receipt."""
+    status = receipt['status']
+    result = {'status': status}
+    if status == 'failed' and receipt.get('error') == SCHEDULE_TOOL_FAILURE:
+        result['error_code'] = 'native_tool_failed'
+    if status == 'uncertain' and receipt.get('host_pid') is None:
+        result['execution_stopped'] = True
+    return result
 
 
 class ManagedControl:
@@ -100,17 +111,27 @@ class ManagedControl:
                 return {'acknowledged': True}
             if action == 'quarantine_schedule' and set(data) in (fields | {'occurrence_id', 'due'}, fields | {'occurrence_id', 'due', 'admitted_at'}):
                 receipt = store.quarantine_occurrence(data['job_id'], data['revision'], data['occurrence_id'], data['due'])
-                return {'status': receipt['status'], **({'execution_stopped': True} if receipt['status'] == 'uncertain' and receipt.get('host_pid') is None else {})}
+                return _schedule_status(receipt)
             if action == 'cancel_schedule' and set(data) in (fields | {'occurrence_id', 'due'}, fields | {'occurrence_id', 'due', 'admitted_at'}):
                 receipt = store.cancel_occurrence(data['job_id'], data['revision'], data['occurrence_id'], data['due'])
-                return {'status': receipt['status'], **({'execution_stopped': True} if receipt['status'] == 'uncertain' and receipt.get('host_pid') is None else {})}
+                return _schedule_status(receipt)
             if action != 'invoke_schedule' or set(data) not in (fields | {'occurrence_id', 'due'}, fields | {'occurrence_id', 'due', 'admitted_at'}):
                 raise ValueError('Unknown action or fields')
             try:
                 receipt = store.accept_occurrence(data['job_id'], data['revision'], data['occurrence_id'], data['due'], admitted_at=data.get('admitted_at'))
             except OccurrenceRejected:
                 return {'status': 'rejected', 'execution_stopped': True, 'reason': 'schedule_changed_or_not_due'}
-            return {'execution': {'native_run_id': receipt.get('id'), 'started_at': receipt.get('started_at'), 'finished_at': receipt.get('finished_at'), 'output_source_ids': [receipt['id'] + ':assistant'] if receipt.get('id') and receipt.get('result') else []}, 'run_id': receipt.get('id'), 'status': receipt['status'], **({'execution_stopped': True} if receipt['status'] == 'uncertain' and receipt.get('host_pid') is None else {})}
+            run_id = receipt.get('id')
+            return {
+                **_schedule_status(receipt),
+                'run_id': run_id,
+                'execution': {
+                    'native_run_id': run_id,
+                    'started_at': receipt.get('started_at'),
+                    'finished_at': receipt.get('finished_at'),
+                    'output_source_ids': [run_id + ':assistant'] if run_id and receipt.get('result') else [],
+                },
+            }
 
     async def handle(self, request):
         try:
