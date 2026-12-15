@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.52 (unreleased)
+
+### Fixed
+
+- Identify failed tool calls in scheduled execution receipts without exposing tool inputs or results.
+
 ## 0.2.51 (unreleased)
 
 ### Fixed

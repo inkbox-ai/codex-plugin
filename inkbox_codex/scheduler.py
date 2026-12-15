@@ -15,7 +15,7 @@ import time
 
 from .codex_client import CodexAppServerClient
 from .elicitation import elicitation_response, is_approval
-from .schedules import ScheduleStore, schedule_path
+from .schedules import SCHEDULE_TOOL_FAILURE, ScheduleStore, schedule_path
 from .tools import build_inkbox_mcp_server_config
 
 logger = logging.getLogger(__name__)
@@ -299,7 +299,7 @@ class Scheduler:
                 response = await client.run_detailed(prompt)
                 result = response.text
                 failed_tools = any(call.status == 'failed' for call in response.mcp_tool_calls)
-                error = interaction_error or ('A scheduled tool call failed; inspect the execution output' if failed_tools else '')
+                error = interaction_error or (SCHEDULE_TOOL_FAILURE if failed_tools else '')
                 if response.aborted:
                     error = error or 'Scheduled execution was interrupted'
                 outcome = 'failed' if error else 'succeeded'

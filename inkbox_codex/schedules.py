@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
 
+# This exact receipt value is also used by older schedulers. Never forward arbitrary error text.
+SCHEDULE_TOOL_FAILURE = 'A scheduled tool call failed; inspect the execution output'
 GRACE_SECONDS = 30
 CRON_BATCH_SIZE = 1000
 ACTIVE = ('pending', 'starting', 'running', 'uncertain')

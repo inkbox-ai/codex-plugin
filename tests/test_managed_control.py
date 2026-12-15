@@ -255,3 +255,37 @@ def test_unsettled_failed_delivery_does_not_make_status_unknown(tmp_path):
             assert status['last_delivery_failure']['event_id'] == event(activation, 2)['id']
         finally:
             inbox.close()
+
+
+@pytest.mark.parametrize('status, error, code', [
+    ('failed', 'A scheduled tool call failed; inspect the execution output', 'native_tool_failed'),
+    ('failed', 'Private error details', None),
+    ('uncertain', 'A scheduled tool call failed; inspect the execution output', None),
+    ('succeeded', '', None),
+])
+def test_schedule_poll_reports_only_confirmed_tool_failure(tmp_path, monkeypatch, status, error, code):
+    monkeypatch.setenv('INKBOX_CODEX_HOME', str(tmp_path))
+    monkeypatch.setattr('inkbox_codex.schedules.time.time', lambda: 1060)
+    cfg = BridgeConfig(identity='test-agent', project_dir=str(tmp_path))
+    control = ManagedControl(SimpleNamespace(cfg=cfg), tmp_path / 'control.sock')
+    with ScheduleStore(schedule_path(cfg)) as store:
+        store.use_external_timer()
+        job = store.create('Example', 'Check', {'kind': 'interval', 'seconds': 60}, now=1000)
+        revision = store.registrations()[0]['revision']
+        store.acknowledge_registration(job['id'], revision)
+        command = {'action': 'invoke_schedule', 'job_id': job['id'], 'revision': revision,
+                   'occurrence_id': 'one', 'due': 1060}
+        accepted = control.schedules(command)
+        assert 'error_code' not in accepted
+        run_id = store.claim()['id']
+        store.mark_running(run_id, 'thread')
+        store.finish(run_id, status, result='Private output', error=error)
+        receipt = control.schedules(command)
+        assert receipt == control.schedules(command)
+        assert receipt['run_id'] == run_id == accepted['run_id']
+        assert receipt['status'] == status
+        assert receipt.get('error_code') == code
+        assert receipt.get('execution_stopped', False) == (status == 'uncertain')
+        assert 'Private' not in str(receipt)
+        assert 'inspect the execution output' not in str(receipt)
+        assert len(store.runs(job['id'])) == 1
