@@ -148,7 +148,7 @@ def test_activity_observer_receives_no_tool_arguments_or_results():
         deltas=[],
         mcp_tool_calls=[],
     )
-    client = object.__new__(progress.CodexAppServerClient)
+    client = progress.CodexAppServerClient(BridgeConfig(), developer_instructions="")
     client._turns = {"turn-1": capture}
     client._handle_notification(
         {
