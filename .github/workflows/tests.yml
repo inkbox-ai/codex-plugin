@@ -126,7 +126,6 @@ jobs:
       - name: Install bridge and pinned Slack-aware SDK
         run: >-
           uv pip install --system -e . pytest httpx "inkbox==0.7.54"
-          "inkbox==0.7.54"
       - name: Verify pinned SDK in MCP interpreter
         run: python tests/ci/assert_released_sdk.py
 
@@ -173,33 +172,8 @@ jobs:
       - name: Verify pinned SDK in MCP interpreter
         run: python tests/ci/assert_released_sdk.py
 
+      - name: Require Companion initialization support
+        run: python -c "from inkbox.companion import CompanionResource; assert callable(CompanionResource.load_initialization)"
+
       - name: Contract tests vs real Codex
         run: pytest tests/contract -v
-
-  # Exercise complete Companion initialization with the pinned SDK and real
-  # host, using the same supported SDK floor as the other verification lanes.
-  companion-sdk:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - uses: astral-sh/setup-uv@v8.1.0
-      - name: Install pinned SDK and test dependencies
-        run: >-
-          uv pip install --system -e . pytest httpx "inkbox==0.7.54"
-          "inkbox==0.7.54"
-      - name: Verify pinned SDK in MCP interpreter
-        run: python tests/ci/assert_released_sdk.py
-
-      - name: Verify helper is present (do not silently skip its tests)
-        run: python -c "from inkbox.companion import CompanionResource; assert callable(CompanionResource.load_initialization)"
-      - name: Install pinned Codex
-        run: bash "$GITHUB_WORKSPACE/tests/ci/install_codex.sh"
-      - name: Run unit and host suites including actual SDK pagination
-        run: pytest -q
