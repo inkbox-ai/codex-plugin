@@ -100,6 +100,8 @@ def test_interruption(tmp_path, monkeypatch, case):
                 assert case in first["stage"]
             if case == "initialize":
                 assert ":timeout:" in first["stage"]
+            if case.startswith("thread_"):
+                assert first["stage"].endswith(":starting" if case == "thread_start" else ":resuming")
         else:
             assert len(writes) == 1 and not first["children_complete"]
             assert runtime.journal.activity()["unknown"]
@@ -206,9 +208,24 @@ def test_cold_start_timeout_releases_the_same_conversation(tmp_path, monkeypatch
                 receipt = response["receipt"]
                 assert receipt["state"] == "outcome_unknown"
                 assert receipt["stage"].startswith("codex1:initialize:timeout:not_attempted:")
+                assert receipt["stage"].endswith(":initializing:absent")
                 assert receipt["children_complete"] and not runtime.journal.activity()["unknown"]
         finally:
             await runtime.close()
             await session.close()
 
     asyncio.run(scenario())
+
+
+def test_invalid_native_json_never_logs_response_bytes(caplog):
+    async def scenario():
+        client = make_client()
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(b"private-message-and-credentials\n")
+        stdout.feed_eof()
+        client._proc = NS(stdout=stdout, returncode=1)
+        await client._read_messages()
+
+    asyncio.run(scenario())
+    assert "invalid app-server JSON" in caplog.text
+    assert "private-message" not in caplog.text

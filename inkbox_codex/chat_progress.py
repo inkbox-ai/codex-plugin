@@ -13,6 +13,8 @@ class Progress:
     started: float = field(default_factory=time.monotonic)
     stage: str = "queued"
     failure: str = "none"
+    startup: str = "absent"
+    thread: str = "absent"
     cancelled: bool = False
     returned: bool = False
     request_id: int | None = None
@@ -71,7 +73,8 @@ class Progress:
                       else "not_attempted")
         elapsed = self.elapsed_ms if self.elapsed_ms is not None else self.elapsed()
         return ":".join(("codex1", self.stage, self.failure, submission, owner,
-                         self.settlement(), str(int(self.cancelled)), str(elapsed)))
+                         self.settlement(), str(int(self.cancelled)), str(elapsed),
+                         self.startup, self.thread))
 
     def elapsed(self):
         return min(86_400_000, int((time.monotonic() - self.started) * 1000))
@@ -83,3 +86,18 @@ current: ContextVar[Progress | None] = ContextVar("chat_progress", default=None)
 def stage(name):
     if (progress := current.get()) is not None and not progress.returned:
         progress.stage = name
+        if name == "spawn":
+            progress.startup = "spawning"
+        elif name == "initialize":
+            progress.startup = "initializing"
+        elif name == "config":
+            progress.startup = "initialized"
+        elif name in {"thread_start", "thread_resume"}:
+            progress.thread = "starting" if name == "thread_start" else "resuming"
+        elif name == "prepare":
+            if progress.thread == "starting":
+                progress.thread = "started"
+            elif progress.thread == "resuming":
+                progress.thread = "resumed"
+            elif progress.thread == "absent":
+                progress.startup = progress.thread = "reused"

@@ -537,6 +537,9 @@ class CodexAppServerClient:
                       else "configured executable is not runnable")
             raise CodexStartupError(f"Codex startup failed: {detail}; check CODEX_BIN") from None
         self._process_group_id = self._proc.pid if self._owns_process_group else None
+        if progress := chat_progress.current.get():
+            progress.startup = "spawned"
+            progress.attach(self)
         if self._process_started is not None:
             # Persist ownership before initialization or any other awaited work.
             self._process_started(self._proc.pid)
@@ -654,7 +657,7 @@ class CodexAppServerClient:
             try:
                 message = json.loads(line.decode())
             except json.JSONDecodeError:
-                logger.warning("invalid app-server JSON: %r", line[:500])
+                logger.warning("invalid app-server JSON")
                 continue
 
             if "id" in message and ("result" in message or "error" in message) and "method" not in message:
@@ -791,7 +794,7 @@ class CodexAppServerClient:
                 try:
                     capture.activity_handler(item_type, tool_name)
                 except Exception:
-                    logger.debug("turn activity handler failed", exc_info=True)
+                    logger.debug("turn activity handler failed")
 
         if method == "item/agentMessage/delta":
             capture = self._turns.get(turn_id)
