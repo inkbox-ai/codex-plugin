@@ -18,6 +18,9 @@ class Progress:
     cancelled: bool = False
     returned: bool = False
     request_id: int | None = None
+    start_answered: bool = False
+    saw_activity: bool = False
+    rejected: bool = False
     turn_id: str | None = None
     completed: bool = False
     proc: asyncio.subprocess.Process | None = None
@@ -39,7 +42,21 @@ class Progress:
         self.stage = "submit"
         self.request_id = request_id
 
-    def accepted(self, message):
+    def start_response(self, message):
+        if self.start_answered:
+            return
+        self.start_answered = True
+        if "error" in message:
+            # Only JSON-RPC request validation failures prove that no turn
+            # started. Internal errors and contradictory evidence stay unknown.
+            error = message["error"]
+            self.rejected = (
+                not self.saw_activity and "result" not in message
+                and isinstance(error, dict) and type(error.get("code")) is int
+                and error["code"] in (-32600, -32601, -32602)
+                and isinstance(error.get("message"), str)
+            )
+            return
         result = message.get("result")
         turn = result.get("turn") if isinstance(result, dict) else None
         if isinstance(turn, dict) and isinstance(turn.get("id"), str) and turn["id"]:
@@ -52,6 +69,8 @@ class Progress:
             return "pending"
         if self.request_id is None:
             return "not_submitted"
+        if self.rejected:
+            return "rejected"
         if self.completed:
             return "completed"
         # The leader exiting alone doesn't account for child processes.
@@ -69,7 +88,8 @@ class Progress:
         owner = ("exited" if self.proc is not None and self.proc.returncode is not None
                  else "disconnected" if self.reader is not None and self.reader.done()
                  else "present" if self.proc is not None else "absent")
-        submission = ("accepted" if self.turn_id else "uncertain" if self.request_id is not None
+        submission = ("rejected" if self.rejected else "accepted" if self.turn_id
+                      else "uncertain" if self.request_id is not None
                       else "not_attempted")
         elapsed = self.elapsed_ms if self.elapsed_ms is not None else self.elapsed()
         return ":".join(("codex1", self.stage, self.failure, submission, owner,

@@ -64,6 +64,7 @@ class ChatAdapter:
         session = self.sessions.sessions.get(f"chat:{session_id}")
         client = getattr(session, "_client", None)
         if (progress.proc is not None and progress.request_id is not None and not progress.completed
+                and not progress.rejected
                 and getattr(client, "_proc", None) is progress.proc):
             progress.cancelled = True
             session._interrupting = True

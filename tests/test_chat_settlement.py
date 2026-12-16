@@ -229,3 +229,118 @@ def test_invalid_native_json_never_logs_response_bytes(caplog):
     asyncio.run(scenario())
     assert "invalid app-server JSON" in caplog.text
     assert "private-message" not in caplog.text
+
+
+def test_rejected_start_releases_conversation_without_replaying_or_stopping_owner(tmp_path, monkeypatch):
+    from inkbox_codex.config import BridgeConfig
+    from inkbox_codex.sessions import ContactSession
+    from tests.test_codex_startup_readiness import launcher
+
+    monkeypatch.setenv("INKBOX_CODEX_HOME", str(tmp_path))
+    requests = tmp_path / "requests"
+    path = launcher(tmp_path, f"""
+import json, sys
+starts = 0
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    with open({str(requests)!r}, "a") as log:
+        print(method, file=log)
+    if "id" not in request:
+        continue
+    response = {{"id": request["id"], "result": {{}}}}
+    if method == "thread/start":
+        response["result"] = {{"thread": {{"id": "thread"}}}}
+    if method == "turn/start":
+        starts += 1
+        if starts == 1:
+            del response["result"]
+            response["error"] = {{"code": -32600, "message": "private rejection"}}
+        else:
+            response["result"] = {{"turn": {{"id": "two"}}}}
+    print(json.dumps(response), flush=True)
+    if method == "turn/start" and starts == 2:
+        print(json.dumps({{"method": "turn/completed",
+                          "params": {{"turn": {{"id": "two", "status": "completed"}}}}}}), flush=True)
+""")
+
+    async def scenario():
+        item = spec()
+        key = "chat:" + item["session_id"]
+        session = ContactSession(key, BridgeConfig(codex_bin=path, project_dir=str(tmp_path)),
+                                 AsyncMock(), {}, {"handle": "test"})
+        sessions = {key: session}
+        adapter = ChatAdapter(NS(get=sessions.get, sessions=sessions))
+        db = tmp_path / "journal"
+        runtime = CodexChatRuntime(db, "owner", adapter)
+
+        async def submit(turn):
+            await runtime.control({"action": "chat_start", "spec": turn})
+            await asyncio.wait_for(asyncio.gather(*list(runtime.tasks.values())), 5)
+            return runtime.journal.get(turn["run_id"])
+
+        try:
+            rejected = await submit(item)
+            assert rejected["state"] == "outcome_unknown"
+            assert rejected["error_code"] == "execution_interrupted"
+            assert rejected["children_complete"] and not runtime.journal.activity()["unknown"]
+            assert ":native:rejected:present:rejected:0:" in rejected["stage"]
+            assert "private" not in rejected["stage"]
+            owner = session._client._proc
+            assert owner.returncode is None
+            assert requests.read_text().splitlines().count("turn/start") == 1
+            second = await submit(dict(item, run_id=str(uuid4()), prompt="next"))
+            assert second["state"] == "succeeded"
+            assert session._client._proc is owner
+            methods = requests.read_text().splitlines()
+            assert methods.count("turn/start") == 2 and "turn/interrupt" not in methods
+        finally:
+            await runtime.close()
+            await session.close()
+        journal = Journal(db, "owner")
+        try:
+            assert journal.get(item["run_id"])["state"] == "outcome_unknown"
+            assert not journal.activity()["unknown"]
+        finally:
+            journal.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", [
+    "invalid_method", "invalid_params", "late", "wrong_owner", "wrong_id", "malformed",
+    "internal", "missing_turn", "conflicting", "earlier_activity", "accepted", "wrong_id_type",
+])
+def test_only_owner_bound_pre_execution_rejection_can_settle(case):
+    client = make_client()
+    client._proc = NS(returncode=None)
+    progress = native.chat_progress.Progress("run")
+    progress.submitting(client, 1)
+    client._chat_progress = progress
+    code = {"internal": -32603, "invalid_method": -32601, "invalid_params": -32602}.get(case, -32600)
+    rejection = {"id": 1, "error": {"code": code, "message": "private"}}
+    if case == "wrong_owner":
+        client._proc = NS(returncode=None)
+    elif case == "wrong_id":
+        rejection["id"] = 2
+    elif case == "wrong_id_type":
+        rejection["id"] = True
+    elif case == "malformed":
+        del rejection["error"]["message"]
+    elif case == "missing_turn":
+        client._handle_response({"id": 1, "result": {}})
+    elif case == "conflicting":
+        rejection["result"] = {"turn": {"id": "one"}}
+    elif case == "earlier_activity":
+        client._handle_notification({"method": "turn/started", "params": {"turn": {"id": "one"}}})
+    elif case == "accepted":
+        client._handle_response({"id": 1, "result": {"turn": {"id": "one"}}})
+    elif case == "late":
+        progress.returned = True
+    client._handle_response(rejection)
+    if not progress.returned:
+        assert progress.settlement() == "pending"
+        progress.returned = True
+    expected = "rejected" if case in {"invalid_method", "invalid_params", "late"} else "pending"
+    assert progress.settlement() == expected
+    assert "private" not in progress.diagnostic()

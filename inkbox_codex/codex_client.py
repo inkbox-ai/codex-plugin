@@ -666,6 +666,8 @@ class CodexAppServerClient:
             if "id" in message and "method" in message:
                 params = message.get("params") or {}
                 turn_id = str(params.get("turnId") or "")
+                if turn_id and self._chat_progress is not None:
+                    self._chat_progress.saw_activity = True
                 if turn_id and turn_id in self._finished_turns:
                     continue
                 task = asyncio.create_task(self._handle_server_request(message))
@@ -699,8 +701,8 @@ class CodexAppServerClient:
         # turn/start response can bind the proof to a native turn.
         progress = self._chat_progress
         if (progress and progress.proc is self._proc and progress.request_id == message_id
-                and not progress.turn_id and "error" not in message):
-            progress.accepted(message)
+                and type(message["id"]) is int):
+            progress.start_response(message)
         future = self._pending.pop(message_id, None)
         if future is None or future.done():
             return
@@ -763,6 +765,8 @@ class CodexAppServerClient:
         params = message.get("params") or {}
         turn_id = str(params.get("turnId") or (params.get("turn") or {}).get("id") or "")
 
+        if self._chat_progress is not None and method.startswith(("turn/", "item/")):
+            self._chat_progress.saw_activity = True
         if method == "serverRequest/resolved":
             for task, (request_id, _) in list(self._server_requests.items()):
                 if request_id == params.get("requestId"):
