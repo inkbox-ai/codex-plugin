@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 try:
+    from . import chat_progress
     from . import managed_work, turn_report
     from .codex_client import CodexAppServerClient, CodexAppServerError, CodexTurnFailed, CodexTurnResult
     from .companion import same_author
@@ -44,6 +45,7 @@ try:
     )
     from .prompts import build_channel_prompt, frame_inbound, mentions_agent
 except ImportError:  # pragma: no cover - direct local import/test fallback
+    import chat_progress
     import managed_work
     import turn_report
     from codex_client import CodexAppServerClient, CodexAppServerError, CodexTurnFailed, CodexTurnResult
@@ -116,6 +118,7 @@ class _Turn:
     reply_mode: Optional[str] = None
     reply_meta: Optional[Dict[str, Any]] = None
     completion: Optional["asyncio.Future[Optional[str]]"] = None
+    progress: chat_progress.Progress | None = None
     before_submit: Optional[Callable[[], Awaitable[None]]] = None
     activity_started: bool = False
     delivery_failed: bool = False
@@ -1093,7 +1096,12 @@ class ContactSession:
                     await self._flush_context()
                     outcome = "completed"
                     continue
-                await self._run_turn(turn)
+                token = chat_progress.current.set(turn.progress)
+                try:
+                    chat_progress.stage("session")
+                    await self._run_turn(turn)
+                finally:
+                    chat_progress.current.reset(token)
                 outcome = ("uncertain" if self._shutting_down else "cancelled" if self._interrupting
                            else "failed" if turn.delivery_failed else "completed")
                 error = turn.delivery_error
@@ -1413,6 +1421,7 @@ class ContactSession:
                     tmp.unlink(missing_ok=True)
                     raise
             client = await self._ensure_client()
+            chat_progress.stage("prepare")
             if not self._interrupting:
                 await self._flush_context()
             if turn.before_submit is not None and not self._interrupting:
@@ -1760,6 +1769,7 @@ class ContactSession:
     async def run_chat(self, query, event_handler, request_handler, before_submit=None, model=None, permission_mode="ask"):
         future = asyncio.get_running_loop().create_future()
         await self._queue.put(_Turn(text=query, future=future, capture_tools=True,
+                                   progress=chat_progress.current.get(),
                                    event_handler=event_handler, request_handler=request_handler, before_submit=before_submit, model=model, browser_permission_mode=permission_mode))
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._drain())

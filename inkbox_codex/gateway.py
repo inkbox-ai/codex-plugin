@@ -1725,7 +1725,7 @@ class InkboxGateway:
         ) for session in sessions)
         active += self._managed_ingress
         ingress = getattr(getattr(self, "_managed_control", None), "ingress", None)
-        ingress_unknown = False
+        chat_unknown = ingress_unknown = False
         unsettled = review_required = 0
         failure = None
         last_completed = getattr(self._companion_receiver, "last_completed_unix_ms", 0)
@@ -1734,7 +1734,7 @@ class InkboxGateway:
             last_completed = max(last_completed, chat.journal.last_completed_unix_ms())
             chat_status = chat.journal.activity()
             active += chat_status["active"]
-            ingress_unknown = chat_status["unknown"]
+            chat_unknown = ingress_unknown = chat_status["unknown"]
         if ingress is not None:
             last_completed = max(last_completed, ingress.inbox.last_completed_unix_ms())
             summary = ingress.inbox.summary()
@@ -1758,6 +1758,7 @@ class InkboxGateway:
             "pending_schedule_sync": len(scheduler.store.registrations(pending_only=True)),
             "unsettled": unsettled, "review_required": review_required,
             **({"last_delivery_failure": failure} if failure else {}),
+            "chat_unknown": chat_unknown,
             "unknown": bool(ingress_unknown or not inbox["readable"] or inbox.get("execution_unknown", inbox.get("blocked_conversations", 0))
                             or not status.get("imessage_threading", {}).get("readable", True)
                             or scheduler.store.orphaned_hosts() or scheduler._unrecorded_hosts),

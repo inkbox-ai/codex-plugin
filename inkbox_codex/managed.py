@@ -46,11 +46,10 @@ class ManagedControl:
                 or parent.st_uid != os.getuid() or parent.st_mode & 0o077
                 or self.path.exists() or self.path.is_symlink()):
             raise ValueError('Managed control requires a private directory and unused socket')
-        from .chat_adapter import ChatAdapter
+        from .chat_adapter import ChatAdapter, CodexChatRuntime
         from .daemon import state_dir
-        from .managed_chat import ChatRuntime
         adapter = ChatAdapter(self.gateway.sessions)
-        self.chat = ChatRuntime(state_dir() / "chat.sqlite", os.environ["INKBOX_MANAGED_OWNER_ID"], adapter.run, adapter.cancel, adapter.settled)
+        self.chat = CodexChatRuntime(state_dir() / "chat.sqlite", os.environ["INKBOX_MANAGED_OWNER_ID"], adapter)
         app = web.Application(client_max_size=65536)
         app.router.add_post('/control', self.handle)
         self.runner = web.AppRunner(app, access_log=None)

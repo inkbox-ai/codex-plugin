@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.53 (unreleased)
+
+### Fixed
+
+- Release interrupted chats when submission never started, Codex rejected the request before execution, or the original turn has verifiably stopped.
+
 ## 0.2.52 (unreleased)
 
 ### Fixed
