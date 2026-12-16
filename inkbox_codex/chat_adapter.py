@@ -2,36 +2,115 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
+
+from . import chat_progress
+from .managed_chat import ChatRuntime, TERMINAL, encode
+
+
+class CodexChatRuntime(ChatRuntime):
+    """Keep diagnostic stages through a restart without changing SDK outcomes."""
+
+    def __init__(self, path, owner, adapter):
+        self.adapter = adapter
+        super().__init__(path, owner, adapter.run, adapter.cancel, adapter.settled)
+
+    async def execute(self, spec):
+        await super().execute(spec)
+        self.adapter.cancelled.discard(spec["session_id"])
+        self._record({"receipt": self.journal.get(spec["run_id"])})
+
+    async def control(self, data):
+        result = await super().control(data)
+        self._record(result)
+        return result
+
+    def _record(self, result):
+        receipt = result.get("receipt")
+        if not receipt or receipt["state"] not in TERMINAL:
+            return
+        key = receipt["session_id"]
+        progress = self.adapter.pending.get(key)
+        if not progress or progress.run_id != receipt["run_id"]:
+            return
+        if receipt["state"] != "succeeded":
+            stage = progress.diagnostic()
+            decorated = {**receipt, "stage": stage}
+            # Leave space for the events envelope even on a full receipt.
+            if (receipt.get("stage") != stage and len(encode(decorated).encode()) <= 63500
+                    and len(encode({**result, "receipt": decorated}).encode()) <= 64000):
+                self.journal.save(decorated)
+                result["receipt"] = decorated
+        if receipt["children_complete"]:
+            self.adapter.pending.pop(key, None)
 
 
 class ChatAdapter:
     def __init__(self, sessions):
         self.sessions = sessions
         self.cancelled = set()
-        self.native_turns = {}
+        self.pending = {}
 
     async def cancel(self, session_id):
-        self.cancelled.add(session_id)
+        progress = self.pending.get(session_id)
+        if progress is None:
+            self.cancelled.add(session_id)
+            return
+        if not progress.returned:
+            progress.cancelled = True
+            self.cancelled.add(session_id)
         session = self.sessions.sessions.get(f"chat:{session_id}")
-        if session is not None:
+        client = getattr(session, "_client", None)
+        if (progress.proc is not None and progress.request_id is not None and not progress.completed
+                and getattr(client, "_proc", None) is progress.proc):
+            progress.cancelled = True
             session._interrupting = True
             await session._interrupt_client()
 
     async def settled(self, session_id):
-        session = self.sessions.sessions.get(f"chat:{session_id}")
-        client = getattr(session, "_client", None)
-        turn = self.native_turns.get(session_id)
-        return bool(client and turn and turn in client._finished_turns)
+        # Journal.accept serializes each session until its unknown receipt
+        # settles. Losing the owner in memory is never proof of completion.
+        progress = self.pending.get(session_id)
+        if progress is None:
+            return False
+        return progress.settlement() != "pending"
 
     async def run(self, spec, emit, ask):
+        from .managed_chat import set_stage
+
+        key = spec["session_id"]
+        previous = self.pending.get(key)
+        if previous and previous.settlement() == "pending":
+            raise RuntimeError("Conversation busy")
+        progress = self.pending[key] = chat_progress.Progress(spec["run_id"])
+        token = chat_progress.current.set(progress)
+        try:
+            result = await self._run(spec, emit, ask)
+            if progress.request_id is not None and not progress.completed:
+                raise RuntimeError("Native completion unconfirmed")
+            return result
+        except BaseException as exc:
+            if progress.failure == "none":
+                progress.failure = ("timeout" if isinstance(exc, TimeoutError)
+                                    else "cancelled" if isinstance(exc, asyncio.CancelledError)
+                                    else "transport" if isinstance(exc, OSError) else "native")
+            if progress.request_id is not None:
+                set_stage("awaiting_model")
+            raise
+        finally:
+            progress.returned = True
+            progress.elapsed_ms = progress.elapsed()
+            chat_progress.current.reset(token)
+            self.cancelled.discard(key)
+
+    async def _run(self, spec, emit, ask):
         from .managed_chat import failure_code, file_instruction, safe_text
 
         if spec["session_id"] in self.cancelled:
             self.cancelled.discard(spec["session_id"])
             return {"text": "", "cancelled": True}
-        self.native_turns.pop(spec["session_id"], None)
         session = self.sessions.get(f"chat:{spec['session_id']}")
         tool_ids = {}
         message_ids = {}
@@ -43,9 +122,6 @@ class ChatAdapter:
             )
 
         def event(method, params):
-            turn = params.get("turnId") or (params.get("turn") or {}).get("id")
-            if turn:
-                self.native_turns[spec["session_id"]] = turn
             if method == "item/agentMessage/delta":
                 emit("message.delta", {
                     **({"id": message_id(params["itemId"])} if params.get("itemId") else {}),

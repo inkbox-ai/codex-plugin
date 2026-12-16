@@ -13,10 +13,12 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 try:
+    from . import chat_progress
     from .config import BridgeConfig
     from .delivery_policy import sms_tool_failure_kind
     from .launcher import resolve_codex_launcher
 except ImportError:  # pragma: no cover - direct local import/test fallback
+    import chat_progress
     from config import BridgeConfig
     from delivery_policy import sms_tool_failure_kind
     from launcher import resolve_codex_launcher
@@ -208,6 +210,7 @@ class CodexAppServerClient:
         self._reader_task: Optional[asyncio.Task] = None
         self._stderr_task: Optional[asyncio.Task] = None
         self._server_requests: dict[asyncio.Task, tuple[Any, str]] = {}
+        self._chat_progress = None
         self._finished_turns: set[str] = set()
         self._next_id = 1
         self._pending: Dict[int, "asyncio.Future[Any]"] = {}
@@ -258,6 +261,7 @@ class CodexAppServerClient:
         if not self._initialized:
             await self._initialize()
 
+        chat_progress.stage("config")
         params = self._thread_params()
         if self.force_tool_approval:
             saved = await self._request("config/read", {
@@ -291,8 +295,10 @@ class CodexAppServerClient:
             config["mcp_servers"] = overrides
         if resume_thread_id:
             params["threadId"] = resume_thread_id
+            chat_progress.stage("thread_resume")
             result = await self._request("thread/resume", params)
         else:
+            chat_progress.stage("thread_start")
             result = await self._request("thread/start", params)
         thread = result.get("thread") or {}
         thread_id = str(thread.get("id") or "")
@@ -300,6 +306,7 @@ class CodexAppServerClient:
             raise CodexAppServerError("app-server returned an unexpected thread identity")
         self._lock_session(thread_id)
         self.thread_id = thread_id
+        chat_progress.stage("prepare")
         return thread_id
 
     async def run(
@@ -515,6 +522,7 @@ class CodexAppServerClient:
         env = os.environ.copy() if self._process_env is None else dict(self._process_env)
         self._stderr_tail.clear()
         try:
+            chat_progress.stage("spawn")
             self._proc = await asyncio.create_subprocess_exec(
                 resolve_codex_launcher(self.cfg.codex_bin or "codex"),
                 "app-server",
@@ -533,12 +541,17 @@ class CodexAppServerClient:
             # Persist ownership before initialization or any other awaited work.
             self._process_started(self._proc.pid)
         self._reader_task = asyncio.create_task(self._reader_loop())
+        if progress := chat_progress.current.get():
+            progress.attach(self)
         self._stderr_task = asyncio.create_task(self._stderr_loop())
 
     async def _initialize(self) -> None:
+        chat_progress.stage("initialize")
         try:
             await asyncio.wait_for(self._initialize_request(), timeout=STARTUP_TIMEOUT_SECONDS)
         except (TimeoutError, CodexAppServerError, OSError) as exc:
+            if progress := chat_progress.current.get():
+                progress.failure = "timeout" if isinstance(exc, TimeoutError) else "startup"
             reason = "initialize timed out" if isinstance(exc, TimeoutError) else "initialize failed"
             code = getattr(self._proc, "returncode", None)
             detail = "; ".join(self._stderr_tail)
@@ -595,7 +608,11 @@ class CodexAppServerClient:
     def _write(self, message: Dict[str, Any]) -> None:
         if self._proc is None or self._proc.stdin is None:
             raise CodexAppServerError("Codex app-server is not running")
-        self._proc.stdin.write(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+        encoded = json.dumps(message, separators=(",", ":")).encode() + b"\n"
+        if message.get("method") == "turn/start" and (progress := chat_progress.current.get()):
+            progress.submitting(self, message["id"])
+            self._chat_progress = progress
+        self._proc.stdin.write(encoded)
 
     async def _reader_loop(self) -> None:
         try:
@@ -675,6 +692,12 @@ class CodexAppServerClient:
 
     def _handle_response(self, message: Dict[str, Any]) -> None:
         message_id = int(message["id"])
+        # The waiter may already be gone. Only this process's matching
+        # turn/start response can bind the proof to a native turn.
+        progress = self._chat_progress
+        if (progress and progress.proc is self._proc and progress.request_id == message_id
+                and not progress.turn_id and "error" not in message):
+            progress.accepted(message)
         future = self._pending.pop(message_id, None)
         if future is None or future.done():
             return
@@ -788,6 +811,10 @@ class CodexAppServerClient:
         if method == "turn/completed":
             if turn_id:
                 self._finished_turns.add(turn_id)
+                progress = self._chat_progress
+                if progress and progress.proc is self._proc and progress.turn_id == turn_id:
+                    progress.completed = True
+                    self._chat_progress = None
             for task, (_, request_turn) in list(self._server_requests.items()):
                 if turn_id and request_turn == turn_id:
                     task.cancel()
