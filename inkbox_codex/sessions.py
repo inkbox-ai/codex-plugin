@@ -1134,6 +1134,8 @@ class ContactSession:
                     logger.info("[session %s] turn interrupted by a new message", self.chat_id)
                     continue
                 if turn.conversation is not None:
+                    if isinstance(exc, managed_work.ConversationRefused):
+                        continue  # Never send a notice to a conversation that changed.
                     if turn.conversation.bundle is None:
                         outcome = "uncertain"
                         logger.warning("Conversation turn outcome could not be confirmed")

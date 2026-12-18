@@ -7,6 +7,11 @@ from contextvars import ContextVar
 
 from .turn_report import delivery_failure
 
+
+class ConversationRefused(ValueError):
+    """The current conversation is no longer eligible to start."""
+
+
 _current = ContextVar('managed_deliveries', default=())
 
 
@@ -29,6 +34,8 @@ class DeliveryWork:
         if not success:
             # The delivery failed only if every failed part has a classified failure.
             code = None if uncertain else delivery_failure(error)
+            if not uncertain and isinstance(error, ConversationRefused):
+                code = "native_dispatch_failed"
             if error is not None and (self.error is None or (code is None and self.failure is not None)):
                 # The reported error is the one that decided the outcome: an unclassified part outranks a classified one.
                 self.error = error

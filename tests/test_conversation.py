@@ -64,6 +64,9 @@ class ModelSocket:
             assert binding["session_id"] == self.session_id
             assert binding["live_ids"] == ["m3"]
             assert "temporary" not in str(request)
+            if self.known is None:
+                send(op="ready", binding=binding, admitted=False, reason="context_changed")
+                return
             send(op="ready", binding=binding, generation="one", admitted=True, known_ids=self.known)
             bound = await read()
             binding.update(generation="one", turn_id=self.turn_id)
@@ -99,7 +102,7 @@ class ModelSocket:
 
 
 @pytest.mark.parametrize("known,missing", [([], 3), ([("m0", "1")], 2),
-    ([(f"m{i}", "1") for i in range(3)], 0), ([("m1", "old")], 3)])
+    ([(f"m{i}", "1") for i in range(3)], 0), ([("m1", "old")], 3), (None, 0)])
 def test_active_session_only(tmp_path, monkeypatch, known, missing):
     from inkbox_codex.config import BridgeConfig
     from inkbox_codex.gateway import InkboxGateway
@@ -150,6 +153,14 @@ def test_active_session_only(tmp_path, monkeypatch, known, missing):
                     ingress.inbox.accept(envelope)
                     ingress.start()
                     await proxy.ready.wait()
+                    if known is None:
+                        await session._worker
+                        await asyncio.sleep(0)
+                        assert not proxy.native and not proxy.errors
+                        send.assert_not_awaited()
+                        assert ingress.inbox.latest_failure()["code"] == "native_dispatch_failed"
+                        assert not ingress.inbox.summary()["unsettled"]
+                        return
                     assert ingress.inbox.accept(envelope)["state"] != "completed"
                     client._handle_notification({
                         "method": "item/agentMessage/delta",
