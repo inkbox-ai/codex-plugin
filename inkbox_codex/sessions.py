@@ -1134,8 +1134,14 @@ class ContactSession:
                     logger.info("[session %s] turn interrupted by a new message", self.chat_id)
                     continue
                 if turn.conversation is not None:
-                    outcome = "uncertain"
-                    logger.warning("Conversation turn outcome could not be confirmed")
+                    if turn.conversation.bundle is None:
+                        outcome = "uncertain"
+                        logger.warning("Conversation turn outcome could not be confirmed")
+                    else:
+                        try:
+                            await self._reply("I couldn't start this request. Please send it again.", turn=turn)
+                        except Exception:
+                            logger.warning("Could not send the error notice")
                     continue
                 if tracked_imessage:
                     logger.warning("iMessage turn outcome could not be confirmed; not replaying it")
@@ -1155,6 +1161,8 @@ class ContactSession:
                         await self._notify_turn_activity(turn, outcome)
                     if tracked_imessage:
                         state = "done" if outcome == "completed" else "cancelled" if outcome == "cancelled" else "uncertain"
+                        if outcome == "failed" and turn.conversation is not None and turn.conversation.bundle is not None:
+                            state = "failed"
                         try:
                             await self._imessage_state(state, turn.reply_meta or {})
                         except Exception:
