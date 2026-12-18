@@ -1,0 +1,513 @@
+import asyncio
+import hashlib
+import hmac
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+
+from inkbox_codex.conversation import InvalidConversation, run_isolated
+
+
+pytest.importorskip("inkbox.conversation")
+
+
+def delivery(mode="ephemeral"):
+    binding = dict(activation_id=str(uuid4()), organization_id="example", identity_id="agent",
+                   scope_revision="one", execution_id=str(uuid4()))
+    event = "evt_" + "a" * 64
+    history = [
+        dict(id=f"m{i}", revision="1", text="Same" if i < 3 else "Question", direction="inbound",
+             speaker=speaker, at=f"2026-01-01T00:0{i}:00Z")
+        for i, speaker in enumerate(("A", "B", "C", "D"))
+    ]
+    bundle = dict(binding, version=1, mode=mode, channel="imessage", conversation_id="room",
+                  trigger_id=event, live_ids=["m3"], history=history, facts=[], memories=[], recent=[],
+                  truncated=False)
+    envelope = dict(id=event, event_type="imessage.received",
+                    data={"message": {"id": "m3", "content": "Question", "conversation_id": "room"}},
+                    hosted_delivery=dict(version=1, activation_id=binding["activation_id"],
+                                         event_id=event, starts_agent=True, conversation=bundle))
+    return envelope, bundle, binding
+
+
+def broker(*names):
+    return AsyncMock(return_value={"tools": [{"name": name} for name in names]})
+
+
+class ModelSocket:
+    """Simulate a model transport using only a local socket and memory."""
+
+    def __init__(self, known, change=None):
+        self.known = known
+        self.change = change
+        self.inputs = []
+        self.native = []
+        self.ready = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.errors = []
+
+    async def serve(self, reader, writer):
+        async def read():
+            return json.loads(await reader.readline())
+
+        def send(**data):
+            writer.write(json.dumps(data).encode() + b"\n")
+
+        try:
+            request = await read()
+            assert request["op"] == "open"
+            binding = request["binding"]
+            assert len(binding["session_key"]) == 64
+            assert binding["session_id"] == self.session_id
+            assert binding["live_ids"] == ["m3"]
+            assert "temporary" not in str(request)
+            send(op="ready", binding=binding, generation="one", admitted=True, known_ids=self.known)
+            bound = await read()
+            binding.update(generation="one", turn_id=self.turn_id)
+            assert bound == dict(binding=binding, op="bind")
+            assert hashlib.sha256(self.native[0].encode()).hexdigest() == binding["live_sha256"]
+            for sequence in range(2):
+                frame = dict(binding=dict(binding), op="input", purpose="main",
+                             live_index=0, sequence=sequence, known_ids=self.known, budget=8000)
+                if self.change:
+                    self.change(frame)
+                send(**frame)
+                if self.change:
+                    assert not await reader.readline()
+                    return
+                result = await read()
+                assert result["op"] == "patch" and result["sequence"] == sequence
+                assert result["binding"] == binding
+                model = [{"role": "user", "content": self.native[0]}]
+                for patch in result["patch"]:
+                    assert patch["path"] == "/input/0" and patch["op"] == "add"
+                    model.insert(0, patch["value"])
+                self.inputs.append(model)
+            self.ready.set()
+            assert await read() == dict(binding=binding, op="finish")
+            send(op="closed", binding=binding, applied=2)
+            assert not await reader.readline()
+        except Exception as exc:
+            self.errors.append(exc)
+        finally:
+            writer.close()
+            self.ready.set()
+            self.finished.set()
+
+
+@pytest.mark.parametrize("known,missing", [([], 3), ([("m0", "1")], 2),
+    ([(f"m{i}", "1") for i in range(3)], 0), ([("m1", "old")], 3)])
+def test_active_session_only(tmp_path, monkeypatch, known, missing):
+    from inkbox_codex.config import BridgeConfig
+    from inkbox_codex.gateway import InkboxGateway
+    from inkbox_codex.sessions import ContactSession
+    from inkbox_codex.managed_ingress import ManagedIngress
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("INKBOX_CODEX_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    envelope, bundle, binding = delivery("persistent")
+    envelope["data"]["message"].update(remote_number="+15550100001")
+    bundle["memories"] = ["temporary"]
+    bundle["history"][0]["direction"] = "outbound"
+    monkeypatch.setenv("INKBOX_HOSTED_ACTIVATION_ID", binding["activation_id"])
+
+    async def scenario():
+        cfg = BridgeConfig(identity="agent", signing_key="example", imessage_threaded_replies=True)
+        gateway = InkboxGateway(cfg, conversation_socket="model.sock")
+        gateway._identity = SimpleNamespace(id="agent")
+        gateway._lookup_imessage_conversation_summary = AsyncMock(return_value=None)
+        gateway._resolve_contact_full = AsyncMock(return_value={"id": "chat", "name": "PrivateName"})
+        proxy = ModelSocket(known)
+        proxy.session_id, proxy.turn_id = str(uuid4()), str(uuid4())
+        send = AsyncMock()
+        session = ContactSession("chat", cfg, send, {}, {}, resume_session_id=proxy.session_id,
+                                 imessage_turn_fn=gateway._imessage_turn_state)
+        from inkbox_codex.codex_client import CodexAppServerClient
+
+        client = CodexAppServerClient(cfg, developer_instructions="")
+        client.thread_id = proxy.session_id
+
+        def write(raw):
+            message = json.loads(raw)
+            assert message["method"] == "turn/start"
+            assert message["params"]["threadId"] == proxy.session_id
+            (item,) = message["params"]["input"]
+            proxy.native.append(item["text"])
+            client._handle_response({"id": message["id"], "result": {"turn": {"id": proxy.turn_id}}})
+
+        client._proc = SimpleNamespace(stdin=SimpleNamespace(write=write))
+        session._client = client
+        session._ensure_client = AsyncMock(return_value=client)
+        session._pending_context = ["legacy context"]
+        gateway.sessions = SimpleNamespace(get=lambda key: session if key == "chat" else None)
+        async with await asyncio.start_unix_server(proxy.serve, "model.sock"):
+            async with asyncio.timeout(5):
+                ingress = ManagedIngress(gateway, binding["activation_id"])
+                try:
+                    ingress.inbox.accept(envelope)
+                    ingress.start()
+                    await proxy.ready.wait()
+                    assert ingress.inbox.accept(envelope)["state"] != "completed"
+                    client._handle_notification({
+                        "method": "item/agentMessage/delta",
+                        "params": {"turnId": proxy.turn_id, "delta": "Answer"},
+                    })
+                    client._handle_notification({
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": proxy.turn_id, "status": "completed"}},
+                    })
+                    await session._worker
+                    await asyncio.sleep(0)
+                    assert ingress.inbox.accept(envelope)["state"] == "completed"
+                finally:
+                    await ingress.close()
+                await proxy.finished.wait()
+                assert not proxy.errors, proxy.errors
+        assert len(proxy.native) == 1 and "Question" in proxy.native[0]
+        assert "legacy context" not in proxy.native[0]
+        assert len(proxy.inputs) == 2
+        for context, live in proxy.inputs:
+            assert live["content"] == proxy.native[0]
+            assert "temporary" in context["content"] and "Question" not in context["content"]
+            assert context["content"].count("Same") == missing
+            if missing:
+                history = json.loads(context["content"].splitlines()[2])
+                assert [item["id"] for item in history] == [f"m{i}" for i in range(3 - missing, 3)]
+                assert history[-1]["speaker"] == "C"
+                if missing == 3:
+                    assert history[0]["direction"] == "outbound"
+            assert "temporary" not in live["content"] and "PrivateName" not in live["content"]
+        send.assert_awaited_once()
+        chat, reply, channel, meta = send.await_args.args
+        assert (chat, reply, channel) == ("chat", "Answer", "imessage")
+        assert meta["imessage_reply_target"] == "m3" and "temporary" not in str(meta)
+        for path in tmp_path.rglob("*"):
+            if path.is_file():
+                assert b"temporary" not in path.read_bytes()
+                # The delivery inbox holds source records, never rendered model input.
+                assert b"Earlier correspondence" not in path.read_bytes()
+                if path.name != "events.sqlite3":
+                    assert b"Same" not in path.read_bytes()
+
+    asyncio.run(scenario())
+
+
+def test_current_session_without_hints_has_no_patch(tmp_path, monkeypatch):
+    from inkbox_codex.persistent import NativeTurn
+
+    monkeypatch.chdir(tmp_path)
+    _, bundle, _ = delivery("persistent")
+
+    async def scenario():
+        proxy = ModelSocket([(f"m{i}", "1") for i in range(3)])
+        proxy.session_id, proxy.turn_id = str(uuid4()), str(uuid4())
+        proxy.native.append("Question")
+        turn = NativeTurn("model.sock", "k" * 64, bundle)
+        async with await asyncio.start_unix_server(proxy.serve, "model.sock"):
+            async with asyncio.timeout(5):
+                async with turn.open(proxy.session_id, "Question") as model_input:
+                    model_input.bind(proxy.session_id, proxy.turn_id)
+                    await proxy.ready.wait()
+                await proxy.finished.wait()
+                assert not proxy.errors
+                assert proxy.inputs == [[{"role": "user", "content": "Question"}]] * 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", [
+    lambda f: f["binding"].update(session_id="other"),
+    lambda f: f["binding"].update(turn_id="other"),
+    lambda f: f["binding"].update(generation="other"),
+    lambda f: f.update(purpose="summary"),
+    lambda f: f.update(sequence=2),
+    lambda f: f.update(known_ids=["broken"]),
+])
+def test_no_patch_for_unverified_request(tmp_path, monkeypatch, change):
+    from inkbox_codex.persistent import NativeTurn
+
+    monkeypatch.chdir(tmp_path)
+    _, bundle, _ = delivery("persistent")
+
+    async def scenario():
+        proxy = ModelSocket([], change)
+        proxy.session_id, proxy.turn_id = str(uuid4()), str(uuid4())
+        proxy.native.append("Question")
+        turn = NativeTurn("model.sock", "k" * 64, bundle)
+        async with await asyncio.start_unix_server(proxy.serve, "model.sock"):
+            async with asyncio.timeout(5):
+                with pytest.raises(ValueError):
+                    async with turn.open(proxy.session_id, "Question") as model_input:
+                        model_input.bind(proxy.session_id, proxy.turn_id)
+                        await proxy.finished.wait()
+                assert not proxy.errors and not proxy.inputs
+                with pytest.raises(InvalidConversation):
+                    async with turn.open(proxy.session_id, "Question"):
+                        pytest.fail("A turn cannot be reopened")
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["known", "refused", "lost", "cancelled"])
+def test_admission_and_close_failures(tmp_path, monkeypatch, fault):
+    from inkbox_codex.persistent import NativeTurn
+
+    monkeypatch.chdir(tmp_path)
+    _, bundle, _ = delivery("persistent")
+
+    async def scenario():
+        closed = asyncio.Event()
+        frames = []
+
+        async def serve(reader, writer):
+            try:
+                message = json.loads(await reader.readline())
+                ready = dict(op="ready", binding=message["binding"], generation="one",
+                             known_ids=[["m3", "1"]] if fault == "known" else [],
+                             admitted=fault != "refused")
+                writer.write(json.dumps(ready).encode() + b"\n")
+                while line := await reader.readline():
+                    frames.append(json.loads(line)["op"])
+                    if frames[-1] == "finish":
+                        return
+            finally:
+                writer.close()
+                closed.set()
+
+        turn = NativeTurn("model.sock", "k" * 64, bundle)
+        async with await asyncio.start_unix_server(serve, "model.sock"):
+            async with asyncio.timeout(5):
+                expected = asyncio.CancelledError if fault == "cancelled" else ValueError
+                with pytest.raises(expected):
+                    async with turn.open("session", "live") as model_input:
+                        assert fault in {"lost", "cancelled"}
+                        model_input.bind("session", "turn")
+                        if fault == "cancelled":
+                            raise asyncio.CancelledError
+                await closed.wait()
+                assert turn.bundle is None
+                if fault == "lost":
+                    assert frames == ["bind", "finish"]
+                elif fault == "cancelled":
+                    assert frames == ["bind"]
+                else:
+                    assert not frames
+
+    asyncio.run(scenario())
+
+
+def test_group_background_omits_private_hints():
+    from inkbox_codex.persistent import NativeTurn, turn_options
+
+    _, bundle, _ = delivery("persistent")
+    bundle.update(facts=["private"], memories=["private"], recent=[{"id": "other"}])
+    turn = NativeTurn("model.sock", "k" * 64, bundle)
+    meta = {"conversation_kind": "group", "contact": {"name": "private"}, "contact_memories": ["private"]}
+    assert turn_options(turn, meta) == {"conversation": turn}
+    assert "private" not in str(meta)
+    assert not any(turn.bundle[key] for key in ("facts", "memories", "recent"))
+
+
+def test_pending_conversation_is_not_replayed(tmp_path, monkeypatch):
+    from inkbox_codex.config import BridgeConfig
+    from inkbox_codex.imessage import IMessageState
+
+    monkeypatch.setenv("INKBOX_CODEX_HOME", str(tmp_path))
+    store = IMessageState(BridgeConfig(identity="agent"))
+    assert store.admit("room", "original", {"message_id": "1", "requires_conversation": True})
+    assert store.admit("room", "ordinary", {"message_id": "2"})
+    assert [m["text"] for m in store.replay_pending()] == ["ordinary"]
+
+
+def test_temporary_context_and_scope_changes():
+    envelope, bundle, binding = delivery()
+    bundle["facts"] = ["transient"]
+    run = AsyncMock()
+    for revision in ("one", "two"):
+        binding["scope_revision"] = bundle["scope_revision"] = revision
+        asyncio.run(run_isolated(envelope, **binding, run_turn=run, broker=broker("history")))
+    one, two = [call.args[0] for call in run.await_args_list]
+    assert one["session_key"] != two["session_key"]
+    assert one["context"].count("Same") == 3 and "transient" in one["context"]
+    assert "transient" not in json.dumps(one["live"])
+    assert one["tools"] == ["history"]
+    with pytest.raises(InvalidConversation):
+        asyncio.run(run.await_args.args[1]("late", "history", {}))
+
+
+@pytest.mark.parametrize("bad", ["activation_id", "organization_id", "identity_id", "scope_revision", "execution_id"])
+def test_mismatches_never_reach_tools_or_host(bad):
+    envelope, _, binding = delivery()
+    binding[bad] = str(uuid4())
+    run, call = AsyncMock(), broker()
+    with pytest.raises(InvalidConversation):
+        asyncio.run(run_isolated(envelope, **binding, run_turn=run, broker=call))
+    run.assert_not_called()
+    call.assert_not_called()
+
+
+@pytest.mark.parametrize("event", ["a2a.sent_task.updated", "a2a.task.canceled", "chat", "computer.failed",
+                                    "slack.session_stopped"])
+def test_non_turn_events(event):
+    envelope, _, binding = delivery()
+    envelope["event_type"] = event
+    with pytest.raises(InvalidConversation):
+        asyncio.run(run_isolated(envelope, **binding, run_turn=AsyncMock(), broker=broker()))
+
+
+@pytest.mark.parametrize("state", ["completed", "failed", "input_required"])
+def test_task_is_reply_only(state):
+    envelope, bundle, binding = delivery()
+    bundle.update(channel="a2a", conversation_id="task")
+    envelope.update(event_type="a2a.task.message", data=dict(
+        task_id="task", context_id="ctx", message_id="request", state="working",
+        caller=dict(organization_id="example", identity_id="caller"),
+        sender=dict(organization_id="example", identity_id="caller")))
+    call = broker("task_read", "task_reply", "schedule", "mcp_other", "reply")
+
+    async def run(request, invoke):
+        assert request["tools"] == ["task_read", "task_reply"]
+        for name in ("reply", "schedule", "task_send", "mcp_other", "mcp"):
+            with pytest.raises(InvalidConversation):
+                await invoke("bad", name, {})
+        args = dict(task_id="task", state=state, text="Done")
+        with pytest.raises(InvalidConversation):
+            await invoke("bad", "task_reply", {**args, "task_id": "sibling"})
+        await invoke("answer", "task_reply", args)
+        with pytest.raises(InvalidConversation):
+            await invoke("answer", "task_reply", args)
+        with pytest.raises(InvalidConversation):
+            await invoke("again", "task_reply", args)
+
+    asyncio.run(run_isolated(envelope, **binding, run_turn=run, broker=call))
+    assert call.await_count == 2 and call.await_args.args[1] == "task_reply"
+
+
+def test_schedule_and_selected_tools():
+    envelope, _, binding = delivery()
+    call = broker("schedule", "private_reply", "mcp_selected", "task_reply")
+    fields = dict(name="Daily", timing={"kind": "interval", "seconds": 86400},
+                  task={"kind": "prompt", "prompt": "Check progress"})
+    job = dict(action="create", expected_revision=0, fields=fields)
+
+    async def run(request, invoke):
+        for name, args in [
+            ("private_reply", dict(source_message_id="m0", channel="sms", text="Hi")),
+            ("schedule", {**job, "fields": {**fields, "execution_grant": {}}}),
+            ("mcp", {"name": "task_reply"}), ("task_reply", {}), ("mcp_unlisted", {}),
+        ]:
+            with pytest.raises(InvalidConversation):
+                await invoke("bad", name, args)
+        await invoke("save", "schedule", job)
+        await invoke("update", "schedule", dict(
+            action="update", schedule_id="daily", expected_revision=1, fields={"enabled": False}))
+        await invoke("remove", "schedule", dict(action="delete", schedule_id="daily", expected_revision=2))
+        await invoke("selected", "mcp_selected", {})
+
+    asyncio.run(run_isolated(envelope, **binding, run_turn=run, broker=call))
+    assert call.await_args_list[1].args[1:] == ("schedule", job)
+    assert call.await_args.args[1:] == ("mcp", {"name": "mcp_selected", "arguments": {}})
+
+
+@pytest.mark.parametrize("channel", ["inbound", "schedule"])
+def test_job_delivery(channel):
+    envelope, bundle, binding = delivery()
+    bundle.update(channel=channel, live_ids=[envelope["id"]], history=[])
+    execution = binding["execution_id"]
+    if channel == "schedule":
+        envelope.update(event_type="schedule.fired", data=dict(
+            schedule_id="room", occurrence_id=execution, name="Daily", prompt="Check progress",
+            intended_due_at="2026-01-01T00:00:00Z"))
+    else:
+        envelope.update(event_type="inbound.received", data=dict(
+            source={"id": "inbsrc_room"}, delivery_id=execution, handler={"type": "agent"}))
+    run = AsyncMock()
+    call = broker("history", "private_reply", "task_reply")
+    asyncio.run(run_isolated(envelope, **binding, run_turn=run, broker=call))
+    assert run.await_args.args[0]["tools"] == ["history"]
+    assert run.await_args.args[0]["live"]["data"] == envelope["data"]
+    envelope["data"]["occurrence_id" if channel == "schedule" else "delivery_id"] = str(uuid4())
+    with pytest.raises(InvalidConversation):
+        asyncio.run(run_isolated(envelope, **binding, run_turn=run, broker=call))
+    call.assert_awaited_once()
+
+
+def test_slack_uses_retained_message_id():
+    envelope, bundle, binding = delivery()
+    bundle.update(channel="slack")
+    envelope.update(event_type="slack.thread_reply_received", data=dict(
+        identity_id="agent", message_id="m3", conversation_id="channel"))
+    run = AsyncMock()
+    call = broker("reply")
+    asyncio.run(run_isolated(envelope, **binding, run_turn=run, broker=call))
+    envelope["data"]["message_id"] = "m0"
+    with pytest.raises(InvalidConversation):
+        asyncio.run(run_isolated(envelope, **binding, run_turn=run, broker=call))
+    call.assert_awaited_once()
+
+
+@pytest.mark.parametrize("change", ["state", "caller", "context", "task"])
+def test_unrelated_task_never_reaches_model(change):
+    envelope, bundle, binding = delivery()
+    bundle.update(channel="a2a", conversation_id="task")
+    data = dict(task_id="task", context_id="ctx", state="working",
+                caller=dict(organization_id="example", identity_id="caller"),
+                sender=dict(organization_id="example", identity_id="caller"))
+    if change == "state":
+        data["state"] = "completed"
+    elif change == "caller":
+        data["caller"]["organization_id"] = "another"
+    elif change == "context":
+        del data["context_id"]
+    else:
+        data["task_id"] = "sibling"
+    envelope.update(event_type="a2a.task.created", data=data)
+    call, run = broker("task_read"), AsyncMock()
+    with pytest.raises(InvalidConversation):
+        asyncio.run(run_isolated(envelope, **binding, run_turn=run, broker=call))
+    call.assert_not_called()
+    run.assert_not_called()
+
+
+def signed_request(envelope, key):
+    body = json.dumps(envelope).encode()
+    prefix = (envelope["id"] + ".1.").encode()
+    headers = {
+        "X-Inkbox-Request-Id": envelope["id"],
+        "X-Inkbox-Timestamp": "1",
+        "X-Inkbox-Signature": "sha256=" + hmac.digest(key, prefix + body, "sha256").hex(),
+    }
+    return SimpleNamespace(read=AsyncMock(return_value=body), headers=headers,
+                           url="https://receiver.example.test/webhook")
+
+
+def test_webhook_checks_conversation_before_acceptance(tmp_path):
+    import inkbox_codex.gateway as module
+    from inkbox_codex.managed_inbox import ManagedInbox
+
+    envelope, bundle, binding = delivery("persistent")
+    inbox = ManagedInbox(tmp_path / "inbox" / "events.sqlite3", binding["activation_id"])
+    gateway = object.__new__(module.InkboxGateway)
+    gateway.cfg = SimpleNamespace(require_signature=False, signing_key="example")
+    gateway._identity = SimpleNamespace(id="agent")
+    gateway._managed_control = SimpleNamespace(ingress=SimpleNamespace(inbox=inbox, tasks=[]))
+
+    def accept(key=b"example"):
+        request = signed_request(envelope, key)
+        return asyncio.run(gateway._accept_webhook(request)).status
+
+    try:
+        assert accept(b"wrong") == 401
+        assert accept() == 503
+        from inkbox_codex.persistent import PersistentRuntime
+        gateway.conversation_runtime = PersistentRuntime("model.sock")
+        bundle["mode"] = "ephemeral"
+        assert accept() == 409
+        assert inbox.summary()["pending"] == 0
+        bundle["mode"] = "persistent"
+        assert accept() == 202
+        assert inbox.summary()["pending"] == 1
+    finally:
+        inbox.close()

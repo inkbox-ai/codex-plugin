@@ -58,13 +58,17 @@ class ManagedIngress:
             try:
                 async with asyncio.timeout(86400):
                     payload = await refresh_media(self.gateway, payload)
-                    if payload.get('companion') is not None:
+                    if payload.get('companion') is not None and "conversation" not in payload["hosted_delivery"]:
                         await self.gateway._companion().accept(payload)
                         completed = True
                     else:
                         work = DeliveryWork()
                         with scope((work,)):
-                            response = await self.gateway._route_inkbox_event(payload['event_type'], payload)
+                            if "conversation" in payload["hosted_delivery"]:
+                                from .conversation import dispatch_persistent
+                                response = await dispatch_persistent(self.gateway, payload, self.inbox.activation_id)
+                            else:
+                                response = await self.gateway._route_inkbox_event(payload['event_type'], payload)
                         work.seal()
                         if 200 <= response.status < 300:
                             completed = await work.done

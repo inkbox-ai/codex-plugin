@@ -406,6 +406,23 @@ Tool activity uses one coalesced, edited progress message in the original conver
 
 Offline regression harness: `python -m pytest -q tests/test_slack.py tests/test_slack_harness.py tests/test_slack_attachments.py tests/test_slack_progress.py tests/test_slack_streams.py`.
 
+## Hosted conversations
+
+On compatible hosts, the plugin passes earlier messages to the model as read-only
+background for a single turn. Only the current request starts a turn. A host
+that cannot keep this background out of its saved session must leave this
+feature disabled. Ordinary webhook delivery stays available.
+
+Persistent conversation support is disabled by default. The gateway can accept
+a single email, SMS, iMessage, Slack or WhatsApp message with this extension.
+It checks the active session before submitting the message and filters earlier
+messages by source ID and revision for each model request. A delivery that
+requires temporary context cannot resume as an ordinary prompt after a restart.
+
+An isolated agent can read and reply to the incoming agent task. It cannot
+start a new task from that request. When scheduling is available on other
+turns, the host saves prompt schedules so they can run after the session ends.
+
 ## Sessions
 
 Direct-message sessions are keyed by Inkbox contact, so one person = one conversation across channels. Group SMS, iMessage, and WhatsApp messages share a session keyed by the group conversation, separate from direct messages and other groups, while retaining each sender's identity metadata. Codex session ids are persisted in `~/.inkbox-codex/sessions.json` and resumed across bridge restarts — your conversation picks up where it left off. Replies go out on the channel you last used. If a voice call ends before Codex finishes a voice reply, that late voice reply is dropped instead of silently switching to SMS or email.

@@ -981,8 +981,12 @@ def _install_tunnel_log_filter() -> None:
 class InkboxGateway:
     """Routes Inkbox webhooks into contact-keyed Codex sessions."""
 
-    def __init__(self, cfg: BridgeConfig):
+    def __init__(self, cfg: BridgeConfig, *, conversation_socket=None):
         self.cfg = cfg
+        self.conversation_runtime = None
+        if conversation_socket is not None:
+            from .persistent import PersistentRuntime
+            self.conversation_runtime = PersistentRuntime(conversation_socket)
         if os.getenv("INKBOX_MANAGED_SOCKET") and (
             not cfg.skip_webhook_reconcile or os.getenv("INKBOX_EXTERNAL_SCHEDULER") != "1"
         ):
@@ -2323,6 +2327,23 @@ class InkboxGateway:
             ingress = control.ingress if control is not None else None
             if ingress is None or any(task.done() for task in ingress.tasks):
                 return web.Response(status=503, text="Temporarily unavailable")
+            delivery = envelope["hosted_delivery"]
+            if not isinstance(delivery, dict):
+                return web.Response(status=409, text="Invalid delivery")
+            if "conversation" in delivery:
+                from .conversation import InvalidConversation, _bundle
+                try:
+                    bundle = _bundle(
+                        envelope, mode="persistent", activation_id=ingress.inbox.activation_id,
+                        identity_id=str(self._identity.id) if self._identity else None,
+                    )
+                except InvalidConversation:
+                    return web.Response(status=409, text="Invalid conversation delivery")
+                except ImportError:
+                    return web.Response(status=503, text="Conversation support unavailable")
+                runtime = getattr(self, "conversation_runtime", None)
+                if runtime is None or not runtime.supports(envelope, bundle):
+                    return web.Response(status=503, text="Conversation support unavailable")
             try:
                 # Refused here so the sender retries; a dispatched delivery can no longer be refused.
                 # A retry of a stored delivery still gets its receipt.
@@ -4187,7 +4208,7 @@ class InkboxGateway:
             return None
         return self._contact_summary(matches[0])
 
-    async def _on_mail_received(self, envelope: Dict[str, Any]) -> "web.Response":
+    async def _on_mail_received(self, envelope: Dict[str, Any], *, conversation=None) -> "web.Response":
         data = envelope.get("data") or {}
         message = data.get("message") or {}
         sender = str(message.get("from_address") or "").strip()
@@ -4239,10 +4260,12 @@ class InkboxGateway:
             "agent_identity": agent_identity,
             "contact_memories": contact_memories,
         }
+        from .persistent import turn_options
+        options = turn_options(conversation, meta)
         # A fresh inbound starts a fresh logical reply — reset its failed-send budget.
         self._clear_outbound_failures("email", None, sender, chat_id=chat_id)
         # The channel tag (Subject included) is added by frame_inbound.
-        await self.sessions.get(chat_id).handle_inbound(body_text, "email", meta)
+        await self.sessions.get(chat_id).handle_inbound(body_text, "email", meta, **options)
         return web.json_response({"ok": True})
 
     async def _fetch_mail_attachments(self, message: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -4463,7 +4486,7 @@ class InkboxGateway:
             f"{self._public_url}{DEFAULT_WEBHOOK_PATH}?channel=slack",
         )
 
-    async def _on_slack_received(self, envelope: Dict[str, Any]) -> "web.Response":
+    async def _on_slack_received(self, envelope: Dict[str, Any], *, conversation=None) -> "web.Response":
         from .slack import SLACK_STOP_EVENT, inbound_message, inbound_stop
 
         if not self.cfg.slack_enabled:
@@ -4482,6 +4505,8 @@ class InkboxGateway:
             return web.json_response({"ok": True, "ignored": "sender-not-allowed"})
         if not meta["slack_addressed"] and not self.sessions.has_session(chat_id):
             return web.json_response({"ok": True, "ignored": "unwatched-thread"})
+        from .persistent import turn_options
+        options = turn_options(conversation, meta)
         # One Slack message can arrive under several envelopes; its retained
         # message ID is the admission identity when present.
         message_id = (envelope.get("data") or {}).get("message_id")
@@ -4493,14 +4518,14 @@ class InkboxGateway:
         try:
             from .slack_media import with_attachments
             body = await with_attachments(self._inkbox, body, meta)
-            await self.sessions.get(chat_id).handle_inbound(body, "slack", meta)
+            await self.sessions.get(chat_id).handle_inbound(body, "slack", meta, **options)
         except BaseException:
             self._dedup_rollback(event_key)
             raise
         self._dedup_commit(event_key)
         return web.json_response({"ok": True})
 
-    async def _on_text_received(self, envelope: Dict[str, Any]) -> "web.Response":
+    async def _on_text_received(self, envelope: Dict[str, Any], *, conversation=None) -> "web.Response":
         data = envelope.get("data") or {}
         message = data.get("text_message") or {}
         message_id = str(message.get("id") or "").strip()
@@ -4508,14 +4533,14 @@ class InkboxGateway:
         if self._dedup_begin(event_key):
             return web.json_response({"ok": True, "deduped": True})
         try:
-            response = await self._on_text_received_once(envelope)
+            response = await self._on_text_received_once(envelope, conversation=conversation)
         except Exception:
             self._dedup_rollback(event_key)
             raise
         self._dedup_commit(event_key)
         return response
 
-    async def _on_text_received_once(self, envelope: Dict[str, Any]) -> "web.Response":
+    async def _on_text_received_once(self, envelope: Dict[str, Any], *, conversation=None) -> "web.Response":
         data = envelope.get("data") or {}
         message = data.get("text_message") or {}
         if message.get("direction") == "outbound":
@@ -4582,7 +4607,7 @@ class InkboxGateway:
                 conversation_id=conversation_id,
                 local_phone=local_phone,
                 participants=participants,
-                contact=contact,
+                contact=None if conversation else contact,
             )
         thread_key = self._thread_key("sms", conversation_id)
         chat_id = (
@@ -4608,12 +4633,14 @@ class InkboxGateway:
             "agent_identity": agent_identity,
             "contact_memories": contact_memories,
         }
+        from .persistent import turn_options
+        options = turn_options(conversation, meta)
         # A fresh inbound starts a fresh logical reply — reset its failed-send budget.
         self._clear_outbound_failures("sms", conversation_id, sender, chat_id=chat_id)
-        await self.sessions.get(chat_id).handle_inbound(body, "sms", meta)
+        await self.sessions.get(chat_id).handle_inbound(body, "sms", meta, **options)
         return web.json_response({"ok": True})
 
-    async def _on_imessage_received(self, envelope: Dict[str, Any]) -> "web.Response":
+    async def _on_imessage_received(self, envelope: Dict[str, Any], *, conversation=None) -> "web.Response":
         data = envelope.get("data") or {}
         message = data.get("message") or {}
         message_id = str(message.get("id") or "").strip()
@@ -4621,14 +4648,14 @@ class InkboxGateway:
         if self._dedup_begin(event_key):
             return web.json_response({"ok": True, "deduped": True})
         try:
-            response = await self._on_imessage_received_once(envelope)
+            response = await self._on_imessage_received_once(envelope, conversation=conversation)
         except Exception:
             self._dedup_rollback(event_key)
             raise
         self._dedup_commit(event_key)
         return response
 
-    async def _on_imessage_received_once(self, envelope: Dict[str, Any]) -> "web.Response":
+    async def _on_imessage_received_once(self, envelope: Dict[str, Any], *, conversation=None) -> "web.Response":
         data = envelope.get("data") or {}
         message = data.get("message") or {}
         if not message or message.get("direction") == "outbound":
@@ -4679,7 +4706,7 @@ class InkboxGateway:
                 sender=sender,
                 conversation_id=conversation_id,
                 participants=participants,
-                contact=contact,
+                contact=None if conversation else contact,
             )
         thread_key = self._thread_key("imessage", conversation_id)
         # A group is one shared context for everyone in it, so the conversation -
@@ -4709,9 +4736,11 @@ class InkboxGateway:
             meta["sender_access"] = message.get("sender_access")
             if media:
                 meta["attachments"] = media
+        from .persistent import turn_options
+        options = turn_options(conversation, meta)
         # A fresh inbound starts a fresh logical reply — reset its failed-send budget.
         self._clear_outbound_failures("imessage", conversation_id, sender, chat_id=chat_id)
-        await self.sessions.get(chat_id).handle_inbound(body, "imessage", meta)
+        await self.sessions.get(chat_id).handle_inbound(body, "imessage", meta, **options)
         return web.json_response({"ok": True})
 
     async def _on_imessage_reaction_received(self, envelope: Dict[str, Any]) -> "web.Response":
