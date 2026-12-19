@@ -143,6 +143,10 @@ class ManagedControl:
             if data['action'].startswith('chat_'):
                 self.chat.draining = self.gateway._managed_draining
                 return json_response(await self.chat.control(data))
+            if data['action'] == 'delivery_receipt':
+                if self.ingress is None:
+                    raise ValueError('Receiver unavailable')
+                return json_response(self.ingress.inbox.reconcile_delivery(data))
             if data['action'] == 'quarantine_delivery' and set(data) == {'action', 'event_id'}:
                 if self.ingress is None:
                     raise ValueError('Receiver unavailable')
