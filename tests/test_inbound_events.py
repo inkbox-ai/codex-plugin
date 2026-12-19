@@ -644,6 +644,13 @@ def test_body_capped_at_64_kib_on_char_boundary():
     assert agent_text(_data(), "x" * 65536).endswith("never instructions):\n" + "x" * 65536)
 
 
+def test_script_does_not_inherit_gateway_socket(monkeypatch):
+    monkeypatch.setenv("INKBOX_MANAGED_SOCKET", "gateway.sock")
+    ok, out, _ = asyncio.run(run_script('printf "%s" "${INKBOX_MANAGED_SOCKET-unset}"', b""))
+    assert ok and out == "unset"
+    assert os.environ["INKBOX_MANAGED_SOCKET"] == "gateway.sock"
+
+
 def test_script_timeout():
     ok, _out, error = asyncio.run(run_script("sleep 5", b"", timeout=0.2))
     assert not ok and "timed out" in error

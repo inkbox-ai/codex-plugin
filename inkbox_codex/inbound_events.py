@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional
 
+from .launcher import child_environment
+
 logger = logging.getLogger(__name__)
 
 SCRIPT_TIMEOUT_S = 120.0
@@ -422,7 +424,7 @@ async def run_script(command: str, stdin: bytes, timeout: float = SCRIPT_TIMEOUT
     proc = await asyncio.create_subprocess_exec(
         "/bin/sh", "-c", command, cwd=str(Path.home()),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
+        env=child_environment(), start_new_session=True,
     )
     out, err = bytearray(), bytearray()
     overflow = False

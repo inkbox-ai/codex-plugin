@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 
 from inkbox_codex import codex_client
@@ -28,9 +29,11 @@ def test_present_npm_launcher_without_node_fails_with_actionable_diagnostic(tmp_
 
 
 def test_configured_native_launcher_initializes_without_path_codex_or_node(tmp_path, monkeypatch):
+    monkeypatch.setenv("INKBOX_MANAGED_SOCKET", "gateway.sock")
     records = tmp_path / 'methods.jsonl'
     path = launcher(tmp_path, f'''
-import json, sys
+import json, os, sys
+assert "INKBOX_MANAGED_SOCKET" not in os.environ
 for line in sys.stdin:
     msg = json.loads(line)
     with open({str(records)!r}, 'a') as out:
@@ -41,6 +44,7 @@ for line in sys.stdin:
     monkeypatch.setenv('PATH', '')
     ok, detail = asyncio.run(probe_codex(BridgeConfig(codex_bin=path)))
     assert ok, detail
+    assert os.environ["INKBOX_MANAGED_SOCKET"] == "gateway.sock"
     assert 'model execution not tested' in detail
     methods = [json.loads(line) for line in records.read_text().splitlines()]
     assert methods[0] == 'initialize'
@@ -174,3 +178,23 @@ for line in sys.stdin:
                 os.kill(int(child_pid_path.read_text()), signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def test_session_environment_preserves_chat_scope_without_gateway_socket(tmp_path):
+    env = {"INKBOX_MANAGED_SOCKET": "gateway.sock", "INKBOX_CODEX_CHAT_ID": "chat:example"}
+    path = launcher(tmp_path, '''
+import os
+assert "INKBOX_MANAGED_SOCKET" not in os.environ
+assert os.environ["INKBOX_CODEX_CHAT_ID"] == "chat:example"
+''')
+
+    async def scenario():
+        client = CodexAppServerClient(BridgeConfig(codex_bin=path), developer_instructions="", process_env=env)
+        try:
+            await client._ensure_process()
+            assert await client._proc.wait() == 0
+        finally:
+            await client.disconnect()
+
+    asyncio.run(scenario())
+    assert env["INKBOX_MANAGED_SOCKET"] == "gateway.sock"

@@ -16,12 +16,12 @@ try:
     from . import chat_progress
     from .config import BridgeConfig
     from .delivery_policy import sms_tool_failure_kind
-    from .launcher import resolve_codex_launcher
+    from .launcher import child_environment, resolve_codex_launcher
 except ImportError:  # pragma: no cover - direct local import/test fallback
     import chat_progress
     from config import BridgeConfig
     from delivery_policy import sms_tool_failure_kind
-    from launcher import resolve_codex_launcher
+    from launcher import child_environment, resolve_codex_launcher
 
 logger = logging.getLogger(__name__)
 STARTUP_TIMEOUT_SECONDS = 15.0
@@ -519,7 +519,7 @@ class CodexAppServerClient:
     async def _ensure_process(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
             return
-        env = os.environ.copy() if self._process_env is None else dict(self._process_env)
+        env = child_environment(self._process_env)
         self._stderr_tail.clear()
         try:
             chat_progress.stage("spawn")

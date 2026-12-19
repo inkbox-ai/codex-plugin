@@ -11,6 +11,12 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 
+if __package__:
+    from .launcher import child_environment
+else:
+    from launcher import child_environment
+
+
 def _request_account_usage(codex_bin: str = "codex", timeout: float = 10.0) -> dict:
     """Call app-server account usage endpoints and return their raw payloads."""
     if not shutil.which(codex_bin):
@@ -22,6 +28,7 @@ def _request_account_usage(codex_bin: str = "codex", timeout: float = 10.0) -> d
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=child_environment(),
     )
     assert proc.stdin is not None and proc.stdout is not None
     try:
