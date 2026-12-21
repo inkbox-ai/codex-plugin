@@ -1516,7 +1516,26 @@ class ContactSession:
                         return await run(turn.text, **options)
                     finally:
                         client.turn_started = None
-            operation = submit()
+            async def start():
+                nonlocal client
+                try:
+                    return await submit()
+                except managed_work.FreshSessionRequired:
+                    if (self._interrupting or self._shutting_down or self._client is not client
+                            or turn.conversation is None or turn.conversation.bundle is None):
+                        raise
+                    self.resume_session_id = None
+                    self._pending_context.clear()
+                    self.always_allowed.clear()
+                    if self.on_clear is not None:
+                        self.on_clear(self.chat_id)
+                    await self.close()
+                    if self._interrupting or self._shutting_down:
+                        raise
+                    client = await self._ensure_client()
+                    return await submit()
+
+            operation = start()
             if timeout:
                 try:
                     turn_result = await asyncio.wait_for(operation, timeout=timeout)

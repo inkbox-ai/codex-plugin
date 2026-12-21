@@ -8,6 +8,10 @@ from contextvars import ContextVar
 from .turn_report import delivery_failure
 
 
+class FreshSessionRequired(Exception):
+    """The queued message can start only in a new session."""
+
+
 class ConversationRefused(ValueError):
     """The current conversation is no longer eligible to start."""
 

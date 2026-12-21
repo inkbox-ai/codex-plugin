@@ -33,6 +33,9 @@ class ManagedIngress:
                 turn_report.report(event_id, 'unknown', reason='crashed')
         self.tasks = [asyncio.create_task(self.loop()) for _ in range(4)]
         self.tasks.append(asyncio.create_task(self.loop(protocol_only=True)))
+        runtime = getattr(self.gateway, "conversation_runtime", None)
+        if runtime and hasattr(runtime, "maintain"):
+            self.tasks.append(asyncio.create_task(runtime.maintain(self.inbox)))
 
     async def close(self):
         for task in self.tasks:
@@ -83,6 +86,9 @@ class ManagedIngress:
                 completed, error = False, exc
             finally:
                 self.inbox.finish(event_id, completed=completed, failure=failure)
+                runtime = getattr(self.gateway, "conversation_runtime", None)
+                if runtime and hasattr(runtime, "notify") and "conversation" in payload["hosted_delivery"]:
+                    await runtime.notify("release", payload["hosted_delivery"]["conversation"])
                 if reported:
                     turn_report.report(event_id, 'completed' if completed else state, error=error, reason=reason,
                                        started_unix_ms=started, finished_unix_ms=turn_report.now_ms())
