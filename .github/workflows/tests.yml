@@ -10,6 +10,28 @@ permissions:
   contents: read
 
 jobs:
+  conversation-sdk:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: inkbox-ai/inkbox
+          ref: d12ab833f0cf8862fa4a150e511618073ae701da
+          path: conversation-sdk
+          sparse-checkout: sdk/python
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v8.1.0
+      - name: Exercise conversation recovery with the pinned SDK
+        run: |
+          uv pip install --system -e . ./conversation-sdk/sdk/python pytest
+          python -c "from inkbox.conversation_delivery import run_isolated"
+          python -m pytest -q tests/test_conversation.py
+
   # Offline unit suite. No codex binary installed → the contract tests auto-skip,
   # and the live tests skip without API keys. Fast signal on our own code — cheap
   # enough to run on every push, including draft PRs (the heavy live suite is what
@@ -33,7 +55,7 @@ jobs:
 
       # Live helper regressions exercise the SDK's real pagination offline.
       - name: Install test deps
-        run: uv pip install --system -e . pytest httpx aiohttp segno "croniter>=6.2,<7" "tzdata>=2025.1" "inkbox==0.7.54" "audioop-lts>=0.2.1; python_version >= '3.13'"
+        run: uv pip install --system -e . pytest httpx aiohttp segno "croniter>=6.2,<7" "tzdata>=2025.1" "inkbox==0.7.63" "audioop-lts>=0.2.1; python_version >= '3.13'"
 
       - name: Verify pinned SDK in MCP interpreter
         run: python tests/ci/assert_released_sdk.py
@@ -53,7 +75,7 @@ jobs:
       - uses: astral-sh/setup-uv@v8.1.0
       - name: Install bridge and pinned SDK
         run: >-
-          uv pip install --system -e . pytest httpx "inkbox==0.7.54"
+          uv pip install --system -e . pytest httpx "inkbox==0.7.63"
       - name: Verify pinned SDK in MCP interpreter
         run: python tests/ci/assert_released_sdk.py
 
@@ -92,7 +114,7 @@ jobs:
       - name: Install bridge and pinned native-reply SDK
         run: >-
           uv pip install --system -e . pytest httpx
-          "inkbox==0.7.54"
+          "inkbox==0.7.63"
       - name: Verify pinned SDK in MCP interpreter
         run: python tests/ci/assert_released_sdk.py
 
@@ -125,7 +147,7 @@ jobs:
       - uses: astral-sh/setup-uv@v8.1.0
       - name: Install bridge and pinned Slack-aware SDK
         run: >-
-          uv pip install --system -e . pytest httpx "inkbox==0.7.54"
+          uv pip install --system -e . pytest httpx "inkbox==0.7.63"
       - name: Verify pinned SDK in MCP interpreter
         run: python tests/ci/assert_released_sdk.py
 
@@ -163,7 +185,7 @@ jobs:
       - name: Install bridge + test deps
         run: |
           uv pip install --system \
-            "inkbox==0.7.54" \
+            "inkbox==0.7.63" \
             -e . pytest
 
       - name: Install pinned Codex

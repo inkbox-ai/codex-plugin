@@ -13,6 +13,13 @@ import sys
 logger = logging.getLogger(__name__)
 
 
+def child_environment(source: dict[str, str] | None = None) -> dict[str, str]:
+    """Keep the gateway control socket out of command and app-server environments."""
+    env = os.environ.copy() if source is None else source.copy()
+    env.pop("INKBOX_MANAGED_SOCKET", None)
+    return env
+
+
 def resolve_codex_launcher(configured: str) -> str:
     """Resolve only an installed launcher or its own matching native executable.
 

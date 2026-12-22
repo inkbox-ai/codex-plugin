@@ -102,6 +102,7 @@ class _Turn:
     text: str
     managed_work: list = field(default_factory=list, repr=False)
     managed_admitted: bool = False
+    conversation: Any = field(default=None, repr=False)
     future: Optional["asyncio.Future[Any]"] = None
     # True for a one-shot turn spawned to recover from a rejected reply send.
     # A recovery turn that itself fails to send is not recovered again (no loop).
@@ -730,7 +731,7 @@ class ContactSession:
             self._worker = asyncio.create_task(self._drain())
         return await completion
 
-    async def handle_inbound(self, text: str, mode: str, meta: Dict[str, Any]) -> None:
+    async def handle_inbound(self, text: str, mode: str, meta: Dict[str, Any], *, conversation=None) -> None:
         """Admit source-aware input before it can be buffered or consumed."""
         meta = deepcopy(meta or {})
         if mode == "whatsapp":
@@ -746,7 +747,7 @@ class ContactSession:
             if admitted is False:
                 return
         try:
-            queued = await self._handle_inbound(text, mode, meta)
+            queued = await self._handle_inbound(text, mode, meta, conversation=conversation)
         except BaseException:
             if tracked:
                 await self._imessage_state("uncertain", meta)
@@ -754,7 +755,7 @@ class ContactSession:
         if tracked and not queued:
             await self._imessage_state("done", meta)
 
-    async def _handle_inbound(self, text: str, mode: str, meta: Dict[str, Any]) -> bool:
+    async def _handle_inbound(self, text: str, mode: str, meta: Dict[str, Any], *, conversation=None) -> bool:
         """Route one inbound message: answer a pending escalation, or queue a turn.
 
         Args:
@@ -816,6 +817,8 @@ class ContactSession:
             and not mentioned
         )
         if context_only:
+            if conversation is not None:
+                return False  # The next window includes authorized quiet messages.
             self._flush_imessage_burst()
             await self._queue.put(_Turn(
                 text="Background group message; context only, not a request to act.\n"
@@ -894,7 +897,8 @@ class ContactSession:
             if not fresh_imessage_request and await self._answer_pending(raw_text, consumed_meta):
                 return False
 
-        if self._threaded_imessage(mode) and not meta.get("companion") and not meta.get("reaction"):
+        if (conversation is None and self._threaded_imessage(mode)
+                and not meta.get("companion") and not meta.get("reaction")):
             self._collect_imessage(text, meta)
             return True
 
@@ -904,6 +908,7 @@ class ContactSession:
         # is and who it's talking to (the static system prompt can't).
         turn = _Turn(
             text=frame_inbound(mode, meta, text),
+            conversation=conversation,
             reply_mode=mode,
             reply_meta=deepcopy(meta),
         )
@@ -1128,6 +1133,18 @@ class ContactSession:
                 if self._interrupting:
                     logger.info("[session %s] turn interrupted by a new message", self.chat_id)
                     continue
+                if turn.conversation is not None:
+                    if isinstance(exc, managed_work.ConversationRefused):
+                        continue  # Never send a notice to a conversation that changed.
+                    if turn.conversation.bundle is None:
+                        outcome = "uncertain"
+                        logger.warning("Conversation turn outcome could not be confirmed")
+                    else:
+                        try:
+                            await self._reply("I couldn't start this request. Please send it again.", turn=turn)
+                        except Exception:
+                            logger.warning("Could not send the error notice")
+                    continue
                 if tracked_imessage:
                     logger.warning("iMessage turn outcome could not be confirmed; not replaying it")
                     continue
@@ -1146,6 +1163,8 @@ class ContactSession:
                         await self._notify_turn_activity(turn, outcome)
                     if tracked_imessage:
                         state = "done" if outcome == "completed" else "cancelled" if outcome == "cancelled" else "uncertain"
+                        if outcome == "failed" and turn.conversation is not None and turn.conversation.bundle is not None:
+                            state = "failed"
                         try:
                             await self._imessage_state(state, turn.reply_meta or {})
                         except Exception:
@@ -1422,7 +1441,7 @@ class ContactSession:
                     raise
             client = await self._ensure_client()
             chat_progress.stage("prepare")
-            if not self._interrupting:
+            if not self._interrupting and turn.conversation is None:
                 await self._flush_context()
             if turn.before_submit is not None and not self._interrupting:
                 await turn.before_submit()
@@ -1481,8 +1500,42 @@ class ContactSession:
                     options["event_handler"] = turn.event_handler
                 if turn.reply_mode == "whatsapp" and (turn.reply_meta or {}).get("whatsapp_image_paths"):
                     options["image_paths"] = list(turn.reply_meta["whatsapp_image_paths"])
-                return await run(turn.text, **options)
-            operation = submit()
+                if turn.conversation is None:
+                    return await run(turn.text, **options)
+                async with turn.conversation.open(client.thread_id, turn.text) as model_input:
+                    if self._interrupting or self._client is not client:
+                        raise RuntimeError("Conversation was interrupted before submission")
+
+                    def started(thread_id, turn_id):
+                        if not bind(source, thread_id, turn_id):
+                            raise RuntimeError("Conversation source is no longer active")
+                        model_input.bind(thread_id, turn_id)
+
+                    client.turn_started = started
+                    try:
+                        return await run(turn.text, **options)
+                    finally:
+                        client.turn_started = None
+            async def start():
+                nonlocal client
+                try:
+                    return await submit()
+                except managed_work.FreshSessionRequired:
+                    if (self._interrupting or self._shutting_down or self._client is not client
+                            or turn.conversation is None or turn.conversation.bundle is None):
+                        raise
+                    self.resume_session_id = None
+                    self._pending_context.clear()
+                    self.always_allowed.clear()
+                    if self.on_clear is not None:
+                        self.on_clear(self.chat_id)
+                    await self.close()
+                    if self._interrupting or self._shutting_down:
+                        raise
+                    client = await self._ensure_client()
+                    return await submit()
+
+            operation = start()
             if timeout:
                 try:
                     turn_result = await asyncio.wait_for(operation, timeout=timeout)

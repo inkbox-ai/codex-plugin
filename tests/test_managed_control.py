@@ -289,3 +289,19 @@ def test_schedule_poll_reports_only_confirmed_tool_failure(tmp_path, monkeypatch
         assert 'Private' not in str(receipt)
         assert 'inspect the execution output' not in str(receipt)
         assert len(store.runs(job['id'])) == 1
+
+
+def test_delivery_receipt_uses_only_the_private_inbox(tmp_path):
+    command = {'action': 'delivery_receipt', 'event_id': 'evt_' + 'c' * 64, 'activation_id': 'owner', 'attempt': 2}
+    control = ManagedControl(SimpleNamespace(), tmp_path / 'control.sock')
+    request = SimpleNamespace(json=AsyncMock(return_value=command))
+    assert asyncio.run(control.handle(request)).status == 409
+    calls = []
+
+    def reconcile(value):
+        calls.append(value)
+        return {'receipt_id': 'b' * 32}
+
+    control.ingress = SimpleNamespace(inbox=SimpleNamespace(reconcile_delivery=reconcile))
+    result = asyncio.run(control.handle(request))
+    assert result.status == 200 and calls == [command]

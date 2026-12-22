@@ -33,6 +33,9 @@ class ManagedIngress:
                 turn_report.report(event_id, 'unknown', reason='crashed')
         self.tasks = [asyncio.create_task(self.loop()) for _ in range(4)]
         self.tasks.append(asyncio.create_task(self.loop(protocol_only=True)))
+        runtime = getattr(self.gateway, "conversation_runtime", None)
+        if runtime and hasattr(runtime, "maintain"):
+            self.tasks.append(asyncio.create_task(runtime.maintain(self.inbox)))
 
     async def close(self):
         for task in self.tasks:
@@ -58,13 +61,17 @@ class ManagedIngress:
             try:
                 async with asyncio.timeout(86400):
                     payload = await refresh_media(self.gateway, payload)
-                    if payload.get('companion') is not None:
+                    if payload.get('companion') is not None and "conversation" not in payload["hosted_delivery"]:
                         await self.gateway._companion().accept(payload)
                         completed = True
                     else:
                         work = DeliveryWork()
                         with scope((work,)):
-                            response = await self.gateway._route_inkbox_event(payload['event_type'], payload)
+                            if "conversation" in payload["hosted_delivery"]:
+                                from .conversation import dispatch_persistent
+                                response = await dispatch_persistent(self.gateway, payload, self.inbox.activation_id)
+                            else:
+                                response = await self.gateway._route_inkbox_event(payload['event_type'], payload)
                         work.seal()
                         if 200 <= response.status < 300:
                             completed = await work.done
@@ -79,6 +86,9 @@ class ManagedIngress:
                 completed, error = False, exc
             finally:
                 self.inbox.finish(event_id, completed=completed, failure=failure)
+                runtime = getattr(self.gateway, "conversation_runtime", None)
+                if runtime and hasattr(runtime, "notify") and "conversation" in payload["hosted_delivery"]:
+                    await runtime.notify("release", payload["hosted_delivery"]["conversation"])
                 if reported:
                     turn_report.report(event_id, 'completed' if completed else state, error=error, reason=reason,
                                        started_unix_ms=started, finished_unix_ms=turn_report.now_ms())

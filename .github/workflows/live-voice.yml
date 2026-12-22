@@ -83,7 +83,7 @@ jobs:
       - name: Install bridge + test deps
         run: |
           uv pip install --system \
-            "inkbox==0.7.54" \
+            "inkbox==0.7.63" \
             -e . pytest fastapi 'uvicorn[standard]'
 
       - name: Install pinned Codex
