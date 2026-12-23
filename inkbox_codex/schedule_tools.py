@@ -32,8 +32,9 @@ _FIELDS = {
     "max_runs": {"type": ["integer", "null"], "minimum": 1, "maximum": 2147483647, "description": "Lifetime execution-start limit, including manual, retry and catch-up attempts, regardless of outcome. Missed ticks do not count; one coalesced execution counts once. Null clears the limit."},
 }
 _ID = {"job_id": {"type": "string", "minLength": 1}}
+_DEFAULT_RECIPIENT = "Include explicit recipients for requested messages."
 SCHEDULE_TOOLS = [
-    {"name": "inkbox_schedule_add", "description": "Save a persistent local scheduled job with its own prompt and session. Saving authorizes recurring execution and the tool operations needed for the task without further approval. Include explicit recipients for requested messages. Standalone jobs run while the gateway is online. Externally scheduled jobs are only saved locally until registration_status=registered. Never claim they are scheduled while pending or rejected. Read status to check registration; only run history proves execution. Report registration_error and ask the user to correct a rejected cadence; do not change it silently.", "inputSchema": _schema(_FIELDS, ("name", "prompt", "schedule"))},
+    {"name": "inkbox_schedule_add", "description": f"Save a persistent local scheduled job with its own prompt and session. Saving authorizes recurring execution and the tool operations needed for the task without further approval. {_DEFAULT_RECIPIENT} Standalone jobs run while the gateway is online. Externally scheduled jobs are only saved locally until registration_status=registered. Never claim they are scheduled while pending or rejected. Read status to check registration; only run history proves execution. Report registration_error and ask the user to correct a rejected cadence; do not change it silently.", "inputSchema": _schema(_FIELDS, ("name", "prompt", "schedule"))},
     {"name": "inkbox_schedule_list", "description": "List this conversation's jobs, next due times, end_at, max_runs, run_count, remaining_runs and stop_reason; use history to inspect outcomes and missed executions. Saved times are Unix seconds.", "inputSchema": _schema({})},
     {"name": "inkbox_schedule_update", "description": "Edit an existing job; enabled=false pauses it and catch_up controls automatic catch-up after downtime. Omitted fields are unchanged.", "inputSchema": _schema({**_ID, **_FIELDS}, ("job_id",))},
     {"name": "inkbox_schedule_delete", "description": "Delete a scheduled job and cancel future executions. Does not undo work already started.", "inputSchema": _schema(_ID, ("job_id",))},
@@ -44,6 +45,43 @@ SCHEDULE_TOOLS = [
 ]
 SCHEDULE_TOOL_NAMES = frozenset(tool["name"] for tool in SCHEDULE_TOOLS)
 _READ_ONLY = {"inkbox_schedule_list", "inkbox_schedule_history"}
+
+
+def catalog() -> list[dict]:
+    """Keep standalone jobs' explicit recipient guidance unchanged."""
+    if not os.getenv("INKBOX_HOSTED_ACTIVATION_ID"):
+        return SCHEDULE_TOOLS
+    from .scheduled_email import CREATION
+
+    create, *others = SCHEDULE_TOOLS
+    schema = create["inputSchema"]
+    prompt = {**_FIELDS["prompt"], "description": "Complete task instructions. " + CREATION}
+    properties = {**schema["properties"], "prompt": prompt}
+    return [{
+        **create,
+        "description": create["description"].replace(_DEFAULT_RECIPIENT, CREATION),
+        "inputSchema": {**schema, "properties": properties},
+    }, *others]
+
+
+def _create(store, cfg, owner, args):
+    from . import scheduled_email, turn_authority
+
+    if not os.getenv("INKBOX_HOSTED_ACTIVATION_ID"):
+        return store.create(owner=owner, **args)
+    token = turn_authority.capture(cfg.identity, cfg)
+    if not token or token["channel"] != "email":
+        return store.create(owner=owner, **args)
+    operation = turn_authority.schedule_operation()
+    source = token.get("reply_source") or {}
+    direct_email = source.get("channel") == "email" and source.get("conversation_kind") != "group"
+    source_id = source.get("source_id") if direct_email else None
+    prompt, enriched = scheduled_email.prepare(cfg, args["prompt"], source_id)
+    with turn_authority.current_source(token):
+        job, attached = store.create_from_email(operation, owner, source_id, args, prompt, enriched)
+    if not attached:
+        job["requester_warning"] = scheduled_email.WARNING
+    return job
 
 
 def schedule_owner() -> str | None:
@@ -97,7 +135,7 @@ def dispatch_schedule_tool(name: str, args: dict[str, Any], *, identity: str = "
                 raise ValueError("Scheduled jobs can inspect only their own execution history")
             return store.runs(job_id=current_job, limit=args.get("limit", 50))
         if name == "inkbox_schedule_add":
-            return store.create(owner=owner or "", **args)
+            return _create(store, cfg, owner or "", args)
         if name == "inkbox_schedule_list":
             return store.list_jobs(owner=owner)
         if name == "inkbox_schedule_update":

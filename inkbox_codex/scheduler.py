@@ -266,6 +266,10 @@ class Scheduler:
                 'do not invent answers. '
                 'The current saved task supersedes conflicting instructions in previous runs.'
             )
+            if os.getenv("INKBOX_HOSTED_ACTIVATION_ID"):
+                from .scheduled_email import EXECUTION
+
+                instructions += " " + EXECUTION
             if job['decision_required']:
                 instructions += (
                     ' This job requires a continuation decision. After evaluating the saved task, '

@@ -1916,11 +1916,11 @@ def _imessage_send_tool_entry(spec: ToolSpec) -> Dict[str, Any]:
 def mcp_tool_list(*, whatsapp_configured: bool = False) -> List[Dict[str, Any]]:
     """Return MCP ``tools/list`` entries for every Inkbox tool."""
     from .slack import SLACK_TOOLS
-    from .schedule_tools import SCHEDULE_TOOLS
+    from .schedule_tools import catalog
 
     cfg = read_config()
     from .whatsapp import TOOLS as WHATSAPP_TOOLS
-    return (WHATSAPP_TOOLS if whatsapp_configured else []) + SCHEDULE_TOOLS + (SLACK_TOOLS if cfg.slack_enabled else []) + (
+    return (WHATSAPP_TOOLS if whatsapp_configured else []) + catalog() + (SLACK_TOOLS if cfg.slack_enabled else []) + (
         IMESSAGE_THREAD_TOOLS if cfg.imessage_threaded_replies else []
     ) + [
         _place_call_tool_entry(cfg.voice_stack)
@@ -1957,6 +1957,8 @@ def build_inkbox_mcp_server_config(cfg: Any, *, whatsapp_configured: bool = Fals
     if home:
         env["INKBOX_CODEX_HOME"] = home
     # Codex starts MCP servers with a cleared environment; the remote catalog is filtered in the child.
+    if activation := os.getenv("INKBOX_HOSTED_ACTIVATION_ID"):
+        env["INKBOX_HOSTED_ACTIVATION_ID"] = activation
     excluded = os.getenv("INKBOX_REMOTE_TOOLS_EXCLUDE") or ""
     if excluded:
         env["INKBOX_REMOTE_TOOLS_EXCLUDE"] = excluded

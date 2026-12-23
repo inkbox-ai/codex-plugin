@@ -136,3 +136,21 @@ def validate(token: dict[str, Any] | None) -> None:
         if (not context or context.get("nonce") != nonce or context.get("identity") != token["identity"]
                 or str(context.get("base_url") or "").rstrip("/") != token["base_url"]):
             raise ValueError("The native messaging source is no longer active")
+
+
+def schedule_operation() -> str:
+    """Identify one invocation independently of any model-provided arguments."""
+    from .remote_tools import native_identity
+
+    try:
+        return "email-create:" + native_identity(_request_metadata.get())[1]
+    except Exception as exc:
+        raise ValueError("Missing native tool call identity for email schedule") from exc
+
+
+@contextmanager
+def current_source(token: dict[str, Any]) -> Iterator[None]:
+    """Serialize the short, local schedule commit with source retirement."""
+    with _context_lock(_path(token["chat_id"])):
+        validate(token)
+        yield

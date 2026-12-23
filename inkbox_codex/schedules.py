@@ -294,6 +294,25 @@ class ScheduleStore:
                 self.db.execute('UPDATE jobs SET '+','.join(key+'=?' for key in bounds)+' WHERE id=?', (*bounds.values(), job_id))
         return self.get(job_id)
 
+    def create_from_email(self, operation, owner, source_id, args, prompt, enriched):
+        """Commit the native call receipt and job atomically, even when mail lookup is transient."""
+        request = hashlib.sha256(json.dumps(
+            [owner, source_id, args], sort_keys=True, allow_nan=False
+        ).encode()).hexdigest()
+        with self._transaction():
+            prior = self.db.execute(
+                "SELECT request,receipt FROM external_updates WHERE command_id=?", (operation,)
+            ).fetchone()
+            if prior:
+                if prior["request"] != request:
+                    raise ValueError("Conflicting schedule create retry")
+                receipt = json.loads(prior["receipt"])
+                return self.get(receipt["job_id"], owner=owner), receipt["enriched"]
+            job = self.create(owner=owner, **{**args, "prompt": prompt})
+            receipt = json.dumps({"job_id": job["id"], "enriched": enriched})
+            self.db.execute("INSERT INTO external_updates VALUES(?,?,?)", (operation, request, receipt))
+            return job, enriched
+
     def list_jobs(self, owner=None, include_deleted=False):
         rows = self.db.execute('SELECT * FROM jobs WHERE (? OR deleted=0) AND (? IS NULL OR owner=?) ORDER BY created_at,id',
                                (include_deleted, owner, owner)).fetchall()
