@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+from dataclasses import replace
 import errno
 import fcntl
 import logging
@@ -139,6 +140,17 @@ class Scheduler:
         self._loop_task = None
         self._lock = None
         self._unrecorded_hosts = {}
+        self._grants = {} if 'COMPUTERS_MODEL_ROUTES' in os.environ else None
+
+    def authorize(self, run_id, occurrence_id, grant):
+        # The store also deduplicates by due time. A different operation
+        # must never replace the credential of the original occurrence.
+        if self._grants is None or not self.store.db.execute(
+            "SELECT 1 FROM external_occurrences WHERE run_id=? AND occurrence_id=?",
+            (run_id, occurrence_id),
+        ).fetchone():
+            raise ValueError('Unknown schedule operation')
+        self._grants[run_id] = grant
 
     async def start(self):
         if self._loop_task is not None:
@@ -196,7 +208,16 @@ class Scheduler:
         self.store.materialize(self.clock())
         if self.active is None:
             await self._fence_orphans()
-            run = self.store.claim(self.clock())
+            if self._grants is None:
+                run = self.store.claim(self.clock())
+            else:
+                run = self.store.claim(self.clock(), admitted=self._grants)
+                # Edits and cancellations can retire a pending run before claim.
+                for identifier in list(self._grants):
+                    if (not run or identifier != run['id']) and not self.store.db.execute(
+                        "SELECT 1 FROM runs WHERE id=? AND status='pending'", (identifier,)
+                    ).fetchone():
+                        self._grants.pop(identifier)
             if run:
                 self.active_started = False
                 self.active_run_id = run["id"]
@@ -244,6 +265,11 @@ class Scheduler:
             job = self.store.get(run['job_id'])
             server, _ = build_inkbox_mcp_server_config(self.cfg)
             env = dict(os.environ)
+            cfg = self.cfg
+            if self._grants is not None:
+                model, model_key = self._grants.pop(run['id'])
+                cfg = replace(cfg, codex_model=model)
+                env.update(OPENAI_API_KEY=model_key, CODEX_MODEL=model, COMPUTERS_NATIVE_MODEL=model)
             for key in list(env):
                 if key.startswith(('INKBOX_CODEX_CHAT_', 'INKBOX_CODEX_TURN_', 'INKBOX_SCHEDULE_')):
                     env.pop(key, None)
@@ -286,7 +312,7 @@ class Scheduler:
                 self.store.record_host(run['id'], pid, host['host_start'])
                 self._unrecorded_hosts.pop(run['id'])
 
-            client = self.client_factory(self.cfg, developer_instructions=instructions,
+            client = self.client_factory(cfg, developer_instructions=instructions,
                                          mcp_server_config=server, isolate_process_group=True,
                                          process_env=env, process_started=process_started,
                                          approval_handler=approve)
@@ -346,6 +372,8 @@ class Scheduler:
                 self.store.clear_host(run['id'])
 
     async def close(self):
+        if self._grants is not None:
+            self._grants.clear()
         if self._loop_task:
             self._loop_task.cancel()
             await asyncio.gather(self._loop_task, return_exceptions=True)

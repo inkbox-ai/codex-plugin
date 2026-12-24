@@ -797,7 +797,14 @@ class ScheduleStore:
                 if job['enabled']:
                     self._materialize_safely(job, now)
 
+    def _require_local_dispatch(self):
+        # Locally queued runs have no controller occurrence and cannot ever
+        # receive a model grant. Do not leave them blocking the next due job.
+        if "COMPUTERS_MODEL_ROUTES" in os.environ and self.external_timer():
+            raise ValueError("This hosted schedule requires controller dispatch")
+
     def enqueue(self, job_id, owner=None, now=None):
+        self._require_local_dispatch()
         now = timestamp(now)
         with self._transaction():
             job = self.get(job_id, owner)
@@ -808,6 +815,7 @@ class ScheduleStore:
         return self._run(run_id)
 
     def catch_up(self, job_id, owner=None, now=None):
+        self._require_local_dispatch()
         now = timestamp(now)
         while True:
             with self._transaction():
@@ -832,7 +840,7 @@ class ScheduleStore:
                 return self._run(run_id)
             time.sleep(0.001)
 
-    def claim(self, now=None):
+    def claim(self, now=None, *, admitted=None):
         now = timestamp(now)
         self.materialize(now)
         with self._transaction():
@@ -842,8 +850,12 @@ class ScheduleStore:
                 WHERE status='pending' AND source NOT IN ('manual','retry','catch_up')
                 AND EXISTS(SELECT 1 FROM jobs j JOIN external_occurrences o ON o.job_id=j.id
                     WHERE o.run_id=runs.id AND j.catch_up=0 AND o.due+900<?)""", (now, now))
+            # Only run IDs enter SQL. Scoped credentials are process-local and
+            # must be reissued for pending occurrences after owner restart.
+            permitted = None if admitted is None else json.dumps(list(admitted))
             row = self.db.execute("""SELECT r.id,r.job_id FROM runs r JOIN jobs j ON j.id=r.job_id
                 WHERE r.status='pending' AND j.enabled=1 AND j.deleted=0
+                AND (? IS NULL OR r.id IN (SELECT value FROM json_each(?)))
                 AND ((SELECT timer_owner FROM settings WHERE id=1)='local'
                      OR r.source IN ('manual','retry','catch_up')
                      OR EXISTS(SELECT 1 FROM external_occurrences o WHERE o.run_id=r.id))
@@ -852,7 +864,7 @@ class ScheduleStore:
                 AND (r.source!='auto_catch_up' OR j.next_run IS NULL OR j.next_run>?
                      OR EXISTS(SELECT 1 FROM external_occurrences o WHERE o.run_id=r.id))
                 AND NOT EXISTS(SELECT 1 FROM runs h WHERE h.job_id=j.id AND h.host_pid IS NOT NULL)
-                ORDER BY r.created_at,r.rowid LIMIT 1""", (GRACE_SECONDS, now, now)).fetchone()
+                ORDER BY r.created_at,r.rowid LIMIT 1""", (permitted, permitted, GRACE_SECONDS, now, now)).fetchone()
             if row is None:
                 return None
             self.db.execute("UPDATE runs SET status='starting',started_at=? WHERE id=?", (now, row['id']))
@@ -948,6 +960,7 @@ class ScheduleStore:
             if action == 'retry' and not acknowledge_duplicate_risk:
                 raise ValueError('Retry requires acknowledging possible duplicate side effects')
             if action == 'retry':
+                self._require_local_dispatch()
                 self._require_budget(job, now)
             if action == 'retry' and not job['enabled']:
                 raise ValueError('Resume the job before retrying')

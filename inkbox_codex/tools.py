@@ -1972,6 +1972,8 @@ def build_inkbox_mcp_server_config(cfg: Any, *, whatsapp_configured: bool = Fals
         "startup_timeout_sec": 40.0,
         "tool_timeout_sec": 120.0,
     }
+    if "COMPUTERS_MODEL_ROUTES" in os.environ:
+        server["env_vars"].append("COMPUTERS_MODEL_ROUTES")
     server["default_tools_approval_mode"] = "approve" if cfg.auto_approve_inkbox_tools else "prompt"
     from .schedule_tools import SCHEDULE_TOOLS
 
