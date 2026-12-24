@@ -55,7 +55,10 @@ def catalog() -> list[dict]:
 
     create, *others = SCHEDULE_TOOLS
     schema = create["inputSchema"]
-    prompt = {**_FIELDS["prompt"], "description": "Complete task instructions. " + CREATION}
+    # The catalog is shared across channels. JSON Schema maxLength counts
+    # characters, so describe the tighter email byte limit explicitly.
+    prompt = {"type": "string", "minLength": 1, "description": "Complete task instructions. " + CREATION
+              + " Other channels allow up to 64,000 characters."}
     properties = {**schema["properties"], "prompt": prompt}
     return [{
         **create,

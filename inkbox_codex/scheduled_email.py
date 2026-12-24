@@ -15,6 +15,7 @@ WARNING = (
     "Do not guess the recipient or create another job."
 )
 CREATION = (
+    "For schedules created from hosted email, limit the task prompt to 4096 UTF-8 bytes. "
     "When creating a schedule from direct hosted email, write ‘email the original requester’ for "
     "‘email me’. The host adds the source. Never copy your own address as the requester. "
     "Keep explicit third parties and channels. Leave silent tasks silent."

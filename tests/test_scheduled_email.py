@@ -150,6 +150,10 @@ def test_managed_gateway_forwards_activation_and_guidance(gateway, monkeypatch):
     assert server["env"]["INKBOX_HOSTED_ACTIVATION_ID"] == "activation"
     entry = next(t for t in tools.mcp_tool_list() if t["name"] == "inkbox_schedule_add")
     assert email.CREATION in entry["description"] and email.CREATION in prompts.build_channel_prompt("/tmp")
+    prompt = entry["inputSchema"]["properties"]["prompt"]
+    assert "4096 UTF-8 bytes" in prompt["description"] and "maxLength" not in prompt
     assert email.EXECUTION not in prompts.build_channel_prompt("/tmp")
     monkeypatch.delenv("INKBOX_HOSTED_ACTIVATION_ID")
+    standalone = next(t for t in tools.mcp_tool_list() if t["name"] == "inkbox_schedule_add")
+    assert standalone["inputSchema"]["properties"]["prompt"]["maxLength"] == 64000
     assert email.CREATION not in prompts.build_channel_prompt("/tmp")

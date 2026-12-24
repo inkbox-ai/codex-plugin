@@ -736,7 +736,10 @@ must include a UTC offset; ambiguous local dates are not accepted. During daylig
 saving transitions, a nonexistent cron local time advances to the next valid
 instant; a repeated autumn local time can run twice at distinct UTC times. Use
 UTC for fixed UTC timing. Job prompts
-may contain up to 64,000 characters. Editing a schedule restarts its timing from
+may contain up to 64,000 characters. Creating a schedule from hosted email
+has a tighter limit of 4,096 UTF-8 bytes. If only the added requester context
+would exceed the limit, the original task is saved with a warning.
+Editing a schedule restarts its timing from
 the edit; editing a prompt keeps the job's existing session. A job whose execution
 is already in progress cannot be deleted or have its prompt/schedule changed.
 
@@ -874,6 +877,13 @@ retried. The same recovery commands let you explicitly retry or dismiss it.
 Recovery waits for the previous execution process to stop. If its identity cannot
 be confirmed safely, cleanup remains pending rather than stopping an unrelated
 process; inspect the local process and job history before proceeding.
+
+On hosted gateways with scoped model access, `run-now`, manual `catch-up`, and
+explicit retries wait for controller registration and a grant for that execution.
+Check `schedule runs JOB_ID` for the outcome. When upgrading, any pending local
+run without a controller occurrence is recorded as failed and kept for inspection.
+Use `schedule recover` to retry or dismiss it. The upgrade never replays it.
+
 If a saved schedule can no longer be calculated (for example, its timezone is
 unavailable), that job is paused with a failed history entry. Edit its schedule
 and resume it; other jobs continue running.

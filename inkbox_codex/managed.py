@@ -23,7 +23,9 @@ def json_response(value, **kwargs):
 
 def _schedule_status(receipt):
     """Expose only a known failure category from the durable execution receipt."""
-    status = receipt['status']
+    # A retry has a new run and occurrence. Retire the previous operation
+    # even when the operator resolved it before the controller's next poll.
+    status = 'dismissed' if receipt['status'] == 'retried' else receipt['status']
     result = {'status': status}
     if status == 'failed' and receipt.get('error') == SCHEDULE_TOOL_FAILURE:
         result['error_code'] = 'native_tool_failed'
