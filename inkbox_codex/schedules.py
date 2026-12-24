@@ -500,6 +500,10 @@ class ScheduleStore:
                 active = None
         due, schedule = job['next_run'], job['schedule']
         horizon = min(now, job['end_at']) if job['end_at'] is not None else now
+        if skip and due is not None:
+            # A delayed refusal covers only the registered slot. Later slots
+            # still need their own admission, even if already due.
+            horizon = min(horizon, due)
         if due is not None and due > horizon and job['end_at'] is not None and due > job['end_at']:
             self.db.execute('UPDATE jobs SET next_run=NULL WHERE id=?', (job['id'],))
             job['next_run'] = due = None
