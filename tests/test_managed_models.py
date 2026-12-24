@@ -257,6 +257,38 @@ def test_recovery_retires_previous_occurrence_and_cannot_reuse_its_grant(tmp_pat
         assert store.claim(admitted={retry["id"]})["id"] == retry["id"]
 
 
+def test_settings_drain_waits_for_sync_and_admitted_work_only(tmp_path):
+    from inkbox_codex.gateway import InkboxGateway
+
+    with ScheduleStore(tmp_path / "jobs.sqlite") as store:
+        store.use_external_timer()
+        job = store.create("Check", "Test prompt", {"kind": "interval", "seconds": 60}, now=1000)
+        run = store.enqueue(job["id"], now=1020)
+        scheduler = Scheduler(BridgeConfig(identity="example"), store=store)
+        gateway = SimpleNamespace(
+            _managed_draining=True, _managed_ingress=0, _scheduler=scheduler,
+            _readiness=AsyncMock(return_value={"companion": {"readable": True}, "codex": {"startup_ok": True}}),
+            sessions=SimpleNamespace(sessions={}), _companion_receiver=None, _a2a_jobs={}, _hosted_call_jobs={},
+        )
+
+        def drain():
+            result = asyncio.run(InkboxGateway.managed_status(gateway))
+            return result["pending_schedule_sync"], result["active"]
+
+        assert drain() == (1, 0)
+        revision = store.registrations()[0]["revision"]
+        store.acknowledge_registration(job["id"], revision)
+        assert drain() == (0, 0)
+        store.accept_occurrence(job["id"], revision, "op", 1020, now=1021)
+        scheduler.authorize(run["id"], "op", (MODELS[0], "scoped"))
+        assert drain() == (0, 1)
+        store.claim(now=1022, admitted=scheduler._grants)
+        scheduler._grants.clear()
+        assert drain() == (0, 1)
+        store.finish(run["id"], "succeeded", now=1023)
+        assert drain() == (1, 0)
+
+
 def test_event_and_auxiliary_threads_require_responses(monkeypatch):
     from inkbox_codex.codex_client import CodexAppServerClient
 
