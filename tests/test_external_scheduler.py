@@ -96,6 +96,30 @@ def test_external_backlog_advances_in_one_dispatch(store, delay, catch_up):
     assert store.accept_occurrence(saved['id'], registration['revision'], 'backlog', 1060, now=now)['status'] in {'succeeded', 'missed'}
 
 
+@pytest.mark.parametrize('schedule', [
+    {'kind': 'interval', 'seconds': 600},
+    {'kind': 'cron', 'expression': '*/10 * * * *', 'timezone': 'UTC'},
+])
+@pytest.mark.parametrize('catch_up', [False, True])
+def test_delayed_refusal_skips_only_its_slot(store, monkeypatch, schedule, catch_up):
+    monkeypatch.setenv('COMPUTERS_MODEL_ROUTES', '{}')
+    store.use_external_timer()
+    saved = store.create('Example', 'Check status', schedule, now=1200, catch_up=catch_up)
+    revision = acknowledge(store)['revision']
+    for now in (2405, 2406):
+        assert store.accept_occurrence(saved['id'], revision, 'denied', 1800, now=now, skip=True) == {'status': 'missed'}
+        assert store.get(saved['id'])['next_run'] == 2400
+        assert store.claim(now=now) is None
+    missed, = store.db.execute('SELECT status,source,first_due,last_due,count FROM runs')
+    assert tuple(missed) == ('missed', 'paused', 1800, 1800, 1)
+    advanced = acknowledge(store)
+    receipt = store.accept_occurrence(saved['id'], advanced['revision'], 'allowed', 2400, now=2407)
+    claimed = store.claim(now=2407, admitted={receipt['id']})
+    assert claimed['id'] == receipt['id']
+    assert claimed['first_due'] == claimed['last_due'] == 2400
+    assert store.get(saved['id'])['next_run'] == 3000
+
+
 def test_edit_pause_and_delete_invalidate_registration(store):
     saved = job(store)
     first = acknowledge(store)

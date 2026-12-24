@@ -9,6 +9,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from .hosted import operation_key
 from .schedules import SCHEDULE_TOOL_FAILURE, OccurrenceRejected, ScheduleStore, schedule_path
 
 
@@ -22,7 +23,9 @@ def json_response(value, **kwargs):
 
 def _schedule_status(receipt):
     """Expose only a known failure category from the durable execution receipt."""
-    status = receipt['status']
+    # A retry has a new run and occurrence. Retire the previous operation
+    # even when the operator resolved it before the controller's next poll.
+    status = 'dismissed' if receipt['status'] == 'retried' else receipt['status']
     result = {'status': status}
     if status == 'failed' and receipt.get('error') == SCHEDULE_TOOL_FAILURE:
         result['error_code'] = 'native_tool_failed'
@@ -111,6 +114,11 @@ class ManagedControl:
             if action == 'quarantine_schedule' and set(data) in (fields | {'occurrence_id', 'due'}, fields | {'occurrence_id', 'due', 'admitted_at'}):
                 receipt = store.quarantine_occurrence(data['job_id'], data['revision'], data['occurrence_id'], data['due'])
                 return _schedule_status(receipt)
+            if (action == 'cancel_schedule' and data.get('skip') is True
+                    and set(data) == fields | {'occurrence_id', 'due', 'skip'}):
+                receipt = store.accept_occurrence(data['job_id'], data['revision'], data['occurrence_id'],
+                                                  data['due'], skip=True)
+                return _schedule_status(receipt)
             if action == 'cancel_schedule' and set(data) in (fields | {'occurrence_id', 'due'}, fields | {'occurrence_id', 'due', 'admitted_at'}):
                 receipt = store.cancel_occurrence(data['job_id'], data['revision'], data['occurrence_id'], data['due'])
                 return _schedule_status(receipt)
@@ -166,7 +174,17 @@ class ManagedControl:
                     return json_response({'error': 'temporarily_unavailable'}, status=503)
                 self.gateway._managed_ingress += 1
                 try:
+                    grant = None
+                    if data['action'] == 'invoke_schedule' and 'COMPUTERS_MODEL_ROUTES' in os.environ:
+                        model = data.get('model')
+                        grant = (model, operation_key(data, model))
+                        data = {k: v for k, v in data.items() if k not in {'model', 'model_key'}}
                     result = await asyncio.to_thread(self.schedules, data)
+                    if grant and result['status'] == 'pending':
+                        scheduler = self.gateway._scheduler
+                        if scheduler is None or scheduler.store is None:
+                            raise RuntimeError('Scheduler unavailable')
+                        scheduler.authorize(result['run_id'], data['occurrence_id'], grant)
                 finally:
                     self.gateway._managed_ingress -= 1
             return json_response(result)

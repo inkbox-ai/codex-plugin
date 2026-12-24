@@ -305,3 +305,33 @@ def test_delivery_receipt_uses_only_the_private_inbox(tmp_path):
     control.ingress = SimpleNamespace(inbox=SimpleNamespace(reconcile_delivery=reconcile))
     result = asyncio.run(control.handle(request))
     assert result.status == 200 and calls == [command]
+
+
+@pytest.mark.parametrize('manual', [False, True])
+def test_denied_occurrence_advances_once_without_replay(tmp_path, monkeypatch, manual):
+    monkeypatch.setenv('INKBOX_CODEX_HOME', str(tmp_path))
+    monkeypatch.setenv('COMPUTERS_MODEL_ROUTES', '[]')
+    monkeypatch.setattr('inkbox_codex.schedules.time.time', lambda: 1050 if manual else 1061)
+    cfg = BridgeConfig(identity='test-agent', project_dir=str(tmp_path))
+    control = ManagedControl(SimpleNamespace(cfg=cfg), tmp_path / 'control.sock')
+    with ScheduleStore(schedule_path(cfg)) as store:
+        store.use_external_timer()
+        saved = store.create('Example', 'Check', {'kind': 'interval', 'seconds': 60}, now=1000, catch_up=True)
+        if manual:
+            store.enqueue(saved['id'], now=1050)
+        registration, = store.registrations(pending_only=True)
+        store.acknowledge_registration(saved['id'], registration['revision'])
+        command = {'action': 'cancel_schedule', 'skip': True, 'job_id': saved['id'],
+                   'revision': registration['revision'], 'occurrence_id': 'skipped',
+                   'due': registration['next_due_token']}
+        assert control.schedules(command) == {'status': 'missed'}
+        assert control.schedules(command) == {'status': 'missed'}
+        assert store.claim(now=1062) is None
+        assert store.runs(saved['id'])[0]['status'] == ('failed' if manual else 'missed')
+        next_job, = store.registrations(pending_only=True)
+        assert next_job['enabled'] and next_job['next_due'] == (1060 if manual else 1120)
+        store.acknowledge_registration(saved['id'], next_job['revision'])
+        receipt = store.accept_occurrence(saved['id'], next_job['revision'], 'recovered',
+                                          next_job['next_due_token'], now=next_job['next_due'])
+        assert receipt['status'] == 'pending'
+        assert receipt['count'] == 1

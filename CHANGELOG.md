@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.55 (unreleased)
+
+- Skip a hosted occurrence when model access is unavailable and keep the recurring job scheduled.
+- Keep the original reply address for reminders scheduled from a direct email. Preserve manual runs, retries and catch-up for hosted schedules.
+
 ## 0.2.54 (unreleased)
 
 - Use the shared SDK to validate conversation deliveries and prepare temporary context.

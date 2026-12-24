@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any, Dict, List, Optional
 
 # Appended to the codex system prompt preset for every bridged
 # session. The agent is a full Codex instance with tool access —
 # but the human is on a phone, not in a terminal.
+
 CHANNEL_PROMPT = """
 # Messaging bridge
 
@@ -180,6 +182,10 @@ def build_channel_prompt(
         identity_line=identity_line,
         project_dir=project_dir or "the current directory",
     )
+    if os.getenv("INKBOX_HOSTED_ACTIVATION_ID"):
+        from .scheduled_email import CREATION
+
+        prompt += "\n\n" + CREATION
     if imessage_threaded_replies:
         prompt += "\n\n" + IMESSAGE_THREADED_GUIDANCE
     return prompt

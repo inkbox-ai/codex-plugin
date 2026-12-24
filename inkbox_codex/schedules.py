@@ -200,11 +200,14 @@ class ScheduleStore:
             settings_columns = {row['name'] for row in self.db.execute('PRAGMA table_info(settings)')}
             if 'timer_owner' not in settings_columns:
                 self.db.execute("ALTER TABLE settings ADD COLUMN timer_owner TEXT NOT NULL DEFAULT 'local'")
+            if 'scoped_dispatch' not in settings_columns:
+                self.db.execute('ALTER TABLE settings ADD COLUMN scoped_dispatch INTEGER NOT NULL DEFAULT 0')
             self.db.execute('''CREATE TABLE IF NOT EXISTS external_occurrences (
                 occurrence_id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
                 revision INTEGER NOT NULL, due REAL NOT NULL, run_id TEXT REFERENCES runs(id),
                 UNIQUE(job_id,revision,due)
             )''')
+            self.db.execute('CREATE INDEX IF NOT EXISTS external_run ON external_occurrences(run_id)')
             self.db.execute('''CREATE TABLE IF NOT EXISTS external_cancellations (
                 occurrence_id TEXT PRIMARY KEY, job_id TEXT NOT NULL,
                 revision INTEGER NOT NULL, due REAL NOT NULL
@@ -293,6 +296,25 @@ class ScheduleStore:
             if bounds:
                 self.db.execute('UPDATE jobs SET '+','.join(key+'=?' for key in bounds)+' WHERE id=?', (*bounds.values(), job_id))
         return self.get(job_id)
+
+    def create_from_email(self, operation, owner, source_id, args, prompt, enriched):
+        """Commit the native call receipt and job atomically, even when mail lookup is transient."""
+        request = hashlib.sha256(json.dumps(
+            [owner, source_id, args], sort_keys=True, allow_nan=False
+        ).encode()).hexdigest()
+        with self._transaction():
+            prior = self.db.execute(
+                "SELECT request,receipt FROM external_updates WHERE command_id=?", (operation,)
+            ).fetchone()
+            if prior:
+                if prior["request"] != request:
+                    raise ValueError("Conflicting schedule create retry")
+                receipt = json.loads(prior["receipt"])
+                return self.get(receipt["job_id"], owner=owner), receipt["enriched"]
+            job = self.create(owner=owner, **{**args, "prompt": prompt})
+            receipt = json.dumps({"job_id": job["id"], "enriched": enriched})
+            self.db.execute("INSERT INTO external_updates VALUES(?,?,?)", (operation, request, receipt))
+            return job, enriched
 
     def list_jobs(self, owner=None, include_deleted=False):
         rows = self.db.execute('SELECT * FROM jobs WHERE (? OR deleted=0) AND (? IS NULL OR owner=?) ORDER BY created_at,id',
@@ -466,7 +488,7 @@ class ScheduleStore:
         self.db.execute("UPDATE runs SET catchup_run_id=? WHERE job_id=? AND status='missed' AND source!='paused' AND catchup_run_id IS NULL", (run_id, job['id']))
         return run_id
 
-    def _materialize_job(self, job, now, grace=GRACE_SECONDS):
+    def _materialize_job(self, job, now, grace=GRACE_SECONDS, *, skip=False):
         if self._limit_reason(job, now) == 'max_runs':
             self._stop_job(job, 'max_runs', now)
             return
@@ -478,6 +500,10 @@ class ScheduleStore:
                 active = None
         due, schedule = job['next_run'], job['schedule']
         horizon = min(now, job['end_at']) if job['end_at'] is not None else now
+        if skip and due is not None:
+            # A delayed refusal covers only the registered slot. Later slots
+            # still need their own admission, even if already due.
+            horizon = min(horizon, due)
         if due is not None and due > horizon and job['end_at'] is not None and due > job['end_at']:
             self.db.execute('UPDATE jobs SET next_run=NULL WHERE id=?', (job['id'],))
             job['next_run'] = due = None
@@ -498,7 +524,7 @@ class ScheduleStore:
             if next_due is not None and job['end_at'] is not None and next_due > job['end_at']:
                 next_due = None
             caught_up = next_due is None or next_due > now
-            on_time = caught_up and last >= now - grace and not active
+            on_time = not skip and caught_up and last >= now - grace and not active
             missed_count = count - int(on_time)
             if missed_count:
                 if on_time and schedule['kind'] == 'interval':
@@ -507,7 +533,8 @@ class ScheduleStore:
                     missed_last = croniter(schedule['expression'], datetime.fromtimestamp(last, ZoneInfo(schedule['timezone']))).get_prev(datetime).timestamp()
                 else:
                     missed_last = last
-                self._insert_run(job, 'missed', 'schedule', first, missed_last, missed_count, now)
+                # A denied occurrence, like a paused slot, cannot be auto-replayed.
+                self._insert_run(job, 'missed', 'paused' if skip else 'schedule', first, missed_last, missed_count, now)
             self.db.execute('UPDATE jobs SET next_run=? WHERE id=?', (next_due, job['id']))
             job['next_run'] = next_due
             if on_time:
@@ -518,13 +545,13 @@ class ScheduleStore:
                     self._insert_run(job, 'pending', 'schedule', last, last, 1, now)
         if self._limit_reason(job, now) and job['next_run'] is None:
             self._stop_job(job, 'end_at', now)
-        elif job['catch_up'] and (job['next_run'] is None or job['next_run'] > now):
+        elif not skip and job['catch_up'] and (job['next_run'] is None or job['next_run'] > now):
             self._coalesce(job, now)
 
-    def _materialize_safely(self, job, now, grace=GRACE_SECONDS):
+    def _materialize_safely(self, job, now, grace=GRACE_SECONDS, *, skip=False):
         self.db.execute('SAVEPOINT materialize_job')
         try:
-            self._materialize_job(job, now, grace)
+            self._materialize_job(job, now, grace, skip=skip)
             return True
         except (ValueError, ZoneInfoNotFoundError, OverflowError):
             self.db.execute('ROLLBACK TO materialize_job')
@@ -545,24 +572,51 @@ class ScheduleStore:
         """Persist ownership so an accidental environment change cannot double-fire jobs."""
         with self._transaction():
             self.db.execute("UPDATE settings SET timer_owner='external' WHERE id=1")
+            if 'COMPUTERS_MODEL_ROUTES' in os.environ and not self._scoped_dispatch():
+                # Older local requests have no operation identity. Keep their
+                # prompt, original range and missed-run links for explicit recovery.
+                self.db.execute("""UPDATE runs SET status='failed',finished_at=?,
+                    error='Pending before hosted upgrade. Inspect history and explicitly retry or dismiss.'
+                    WHERE status='pending' AND NOT EXISTS (
+                        SELECT 1 FROM external_occurrences o WHERE o.run_id=runs.id)""", (time.time(),))
+                self.db.execute('UPDATE settings SET scoped_dispatch=1 WHERE id=1')
+
+    def _scoped_dispatch(self):
+        # The CLI can share the gateway's store without inheriting its environment.
+        return bool(self.db.execute('SELECT scoped_dispatch FROM settings WHERE id=1').fetchone()[0])
+
+    def _bound(self, run_id):
+        return self.db.execute('SELECT 1 FROM external_occurrences WHERE run_id=?', (run_id,)).fetchone() is not None
 
     def registrations(self, *, pending_only=False):
         """Return bounded timer and task metadata for authorized management."""
         if not self.external_timer():
             raise ValueError('External scheduling is not configured')
         enabled = bool(self.db.execute('SELECT enabled FROM settings WHERE id=1').fetchone()[0])
+        scoped = self._scoped_dispatch()
         rows = []
         size = 32
         for job in self.list_jobs(include_deleted=True):
             if pending_only and job['registered_revision'] == job['registration_revision']:
                 continue
             active = self._active(job['id'])
+            due = None if active else job['next_run']
+            if scoped and active and active['status'] != 'uncertain':
+                if self._bound(active['id']):
+                    # Claim, session and run-count updates advance the local
+                    # revision. Publishing them mid-run would revoke its grant.
+                    if pending_only:
+                        continue
+                elif active['status'] == 'pending':
+                    # Use a new revision and the request time for dispatch.
+                    # The represented due range and normal cadence stay intact.
+                    due = active['created_at']
             registration = {
                 'job_id': job['id'], 'revision': job['registration_revision'],
                 'enabled': enabled and job['enabled'] and not job['deleted'],
                 'deleted': job['deleted'], 'schedule': job['schedule'], 'catch_up': job['catch_up'],
-                'next_due': None if active else job['next_run'],
-                'next_due_token': None if active or job['next_run'] is None else repr(job['next_run']),
+                'next_due': due,
+                'next_due_token': None if due is None else repr(due),
                 'end_at': job['end_at'], 'max_runs': job['max_runs'], 'run_count': job['run_count'],
                 'decision_required': job['decision_required'],
                 'registered': job['registration_status'] == 'registered',
@@ -588,6 +642,14 @@ class ScheduleStore:
                 (revision, error, job_id, revision)).rowcount
             if changed != 1:
                 raise ValueError('Schedule changed before registration was acknowledged')
+            if error and self._scoped_dispatch():
+                # This failure is part of the rejection itself. Keep the
+                # controller's revision for edits and restore confirmation.
+                if self.db.execute("""UPDATE runs SET status='failed',finished_at=?,error=?
+                        WHERE job_id=? AND status='pending' AND NOT EXISTS (
+                            SELECT 1 FROM external_occurrences o WHERE o.run_id=runs.id)""",
+                        (time.time(), 'Controller rejected this request: ' + error, job_id)).rowcount:
+                    self.db.execute('UPDATE jobs SET registration_revision=registered_revision WHERE id=?', (job_id,))
 
     def mutate_managed(self, command):
         """Durably settle a rejected create without confusing it with a lost reply."""
@@ -708,6 +770,12 @@ class ScheduleStore:
             if prior and prior['run_id']:
                 self.db.execute("UPDATE runs SET status='cancelled',finished_at=? WHERE id=? AND status='pending'", (time.time(), prior['run_id']))
                 return self._run(prior['run_id'])
+            if self._scoped_dispatch():
+                self.db.execute("""UPDATE runs SET status='cancelled',finished_at=?
+                    WHERE status='pending' AND job_id=? AND created_at=?
+                    AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND registration_revision=?)
+                    AND NOT EXISTS (SELECT 1 FROM external_occurrences o WHERE o.run_id=runs.id)""",
+                    (time.time(), job_id, due, job_id, revision))
             return {'status': 'cancelled'}
 
     def quarantine_occurrence(self, job_id, revision, occurrence_id, due):
@@ -724,7 +792,7 @@ class ScheduleStore:
     def cancellation_requested(self, run_id):
         return bool(self.db.execute('SELECT 1 FROM external_cancellations c JOIN external_occurrences o ON o.job_id=c.job_id AND o.revision=c.revision AND o.due=c.due WHERE o.run_id=?', (run_id,)).fetchone())
 
-    def accept_occurrence(self, job_id, revision, occurrence_id, due, now=None, *, admitted_at=None):
+    def accept_occurrence(self, job_id, revision, occurrence_id, due, now=None, *, admitted_at=None, skip=False):
         """Deduplicate dispatch before using the native catch-up and execution rules."""
         now, due = timestamp(now), occurrence_time(due)
         if (not self.external_timer() or type(revision) is not int or revision < 1
@@ -746,21 +814,42 @@ class ScheduleStore:
                 job = self.get(job_id)
             except ValueError as exc:
                 raise OccurrenceRejected('Schedule no longer exists') from exc
+            active = self._active(job_id)
+            requested = (active is not None and self._scoped_dispatch() and active['status'] == 'pending'
+                         and not self._bound(active['id']))
             if (not self.db.execute('SELECT enabled FROM settings WHERE id=1').fetchone()[0]
                     or not job['enabled'] or job['registration_revision'] != revision
-                    or job['registered_revision'] != revision or job['registration_error'] is not None or job['next_run'] != due
-                    or self._active(job_id)):
+                    or job['registration_error'] is not None
+                    or (active is not None and not requested)
+                    or (active['created_at'] if requested else job['next_run']) != due):
                 raise OccurrenceRejected('Schedule changed or is not due')
+            if job['registered_revision'] != revision:
+                if requested:
+                    return {'status': 'deferred'}  # Dispatch raced the acknowledgment.
+                raise OccurrenceRejected('Schedule registration not acknowledged')
             if due > now:
                 raise ValueError('Schedule is not due yet')
             admitted = timestamp(admitted_at) if admitted_at is not None else now
             if not due <= admitted <= now:
                 raise ValueError('Invalid admission time')
-            self._materialize_safely(job, now, grace=900)
-            active = self._active(job_id)
-            if active and not job['catch_up'] and now > due + 900:
-                self.db.execute("UPDATE runs SET status='missed',error='Execution missed its managed start window' WHERE id=?", (active['id'],))
+            if skip:
+                # Only the scoped controller can refuse admission before any
+                # launch. Advance the native timer and save the receipt together.
+                if not self._scoped_dispatch():
+                    raise ValueError('Scoped schedule required')
+                if requested:
+                    self.db.execute("""UPDATE runs SET status='failed',finished_at=?,
+                        error='Model access unavailable. Restore access before retrying.'
+                        WHERE id=? AND status='pending'""", (now, active['id']))
+                else:
+                    self._materialize_safely(job, now, skip=True)
                 active = None
+            elif not requested:
+                self._materialize_safely(job, now, grace=900)
+                active = self._active(job_id)
+                if active and not job['catch_up'] and now > due + 900:
+                    self.db.execute("UPDATE runs SET status='missed',error='Execution missed its managed start window' WHERE id=?", (active['id'],))
+                    active = None
             if self._limit_reason(job, now):
                 self._stop_job(job, self._limit_reason(job, now), now)
                 active = self._active(job_id)
@@ -797,6 +886,8 @@ class ScheduleStore:
                 if not job['enabled']:
                     raise ValueError('Resume the job before catching up')
                 active = self._active(job_id)
+                if active and self._scoped_dispatch() and self._bound(active['id']):
+                    raise ValueError('Resolve the active execution before catching up')
                 if active and (active['status'] != 'pending' or active['source'] not in {'catch_up', 'auto_catch_up', 'schedule'}):
                     raise ValueError('Resolve the active execution before catching up')
                 self._materialize_job(job, now)
@@ -813,27 +904,38 @@ class ScheduleStore:
                 return self._run(run_id)
             time.sleep(0.001)
 
-    def claim(self, now=None):
+    def claim(self, now=None, *, admitted=None):
         now = timestamp(now)
         self.materialize(now)
         with self._transaction():
             if not self.db.execute('SELECT enabled FROM settings WHERE id=1').fetchone()[0]:
                 return None
+            scoped = self._scoped_dispatch()
+            if scoped and admitted is None:
+                return None
+            if scoped:
+                for row in self.db.execute("""SELECT j.id FROM jobs j JOIN runs r ON j.id=r.job_id
+                        WHERE r.status='pending' AND j.end_at+? < ?""", (GRACE_SECONDS, now)).fetchall():
+                    self._stop_job(self.get(row['id']), 'end_at', now)
             self.db.execute("""UPDATE runs SET status='missed',finished_at=?,error='Execution missed its managed start window'
                 WHERE status='pending' AND source NOT IN ('manual','retry','catch_up')
                 AND EXISTS(SELECT 1 FROM jobs j JOIN external_occurrences o ON o.job_id=j.id
                     WHERE o.run_id=runs.id AND j.catch_up=0 AND o.due+900<?)""", (now, now))
+            # Only run IDs enter SQL. Scoped credentials are process-local and
+            # must be reissued for pending occurrences after owner restart.
+            permitted = None if admitted is None else json.dumps(list(admitted))
             row = self.db.execute("""SELECT r.id,r.job_id FROM runs r JOIN jobs j ON j.id=r.job_id
                 WHERE r.status='pending' AND j.enabled=1 AND j.deleted=0
+                AND (? IS NULL OR r.id IN (SELECT value FROM json_each(?)))
                 AND ((SELECT timer_owner FROM settings WHERE id=1)='local'
-                     OR r.source IN ('manual','retry','catch_up')
+                     OR ((SELECT scoped_dispatch FROM settings WHERE id=1)=0 AND r.source IN ('manual','retry','catch_up'))
                      OR EXISTS(SELECT 1 FROM external_occurrences o WHERE o.run_id=r.id))
                 AND (j.end_at IS NULL OR j.end_at+? >= ?)
                 AND (j.max_runs IS NULL OR j.run_count<j.max_runs)
                 AND (r.source!='auto_catch_up' OR j.next_run IS NULL OR j.next_run>?
                      OR EXISTS(SELECT 1 FROM external_occurrences o WHERE o.run_id=r.id))
                 AND NOT EXISTS(SELECT 1 FROM runs h WHERE h.job_id=j.id AND h.host_pid IS NOT NULL)
-                ORDER BY r.created_at,r.rowid LIMIT 1""", (GRACE_SECONDS, now, now)).fetchone()
+                ORDER BY r.created_at,r.rowid LIMIT 1""", (permitted, permitted, GRACE_SECONDS, now, now)).fetchone()
             if row is None:
                 return None
             self.db.execute("UPDATE runs SET status='starting',started_at=? WHERE id=?", (now, row['id']))

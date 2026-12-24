@@ -129,6 +129,10 @@ def test_saved_task_authorizes_each_execution_without_persistent_approval(enviro
                 await settle(scheduler)
                 assert store.runs(job['id'])[0]['status'] == 'succeeded'
             assert clients.responses == [expected, expected]
+            from inkbox_codex.scheduled_email import EXECUTION
+            for client in clients.clients:
+                assert client.options["developer_instructions"].count(EXECUTION) == int(hosted)
+                assert EXECUTION not in client.prompts[0]
             assert cfg.auto_approve_inkbox_tools is False
         finally:
             await scheduler.close()

@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import uuid
+from contextvars import ContextVar
 
 from . import chat_progress
+from .hosted import operation_key
 from .managed_chat import ChatRuntime, TERMINAL, encode
+
+
+# ChatRuntime creates the runner task while accepting a clean, replayable spec.
+_chat_key = ContextVar("codex_chat_key", default=None)
 
 
 class CodexChatRuntime(ChatRuntime):
@@ -23,7 +30,17 @@ class CodexChatRuntime(ChatRuntime):
         self._record({"receipt": self.journal.get(spec["run_id"])})
 
     async def control(self, data):
-        result = await super().control(data)
+        if data.get("action") == "chat_start":
+            spec = data["spec"]
+            if not isinstance(spec, dict) or "model_key" in spec:
+                raise ValueError("Unexpected credential in chat spec")
+            token = _chat_key.set(operation_key(data, spec.get("model")))
+            try:
+                result = await super().control({"action": "chat_start", "spec": spec})
+            finally:
+                _chat_key.reset(token)
+        else:
+            result = await super().control(data)
         self._record(result)
         return result
 
@@ -81,6 +98,10 @@ class ChatAdapter:
     async def run(self, spec, emit, ask):
         from .managed_chat import set_stage
 
+        model_key = _chat_key.get()
+        _chat_key.set(None)  # Do not propagate authority into long-lived queue workers.
+        if "COMPUTERS_MODEL_ROUTES" in os.environ and not model_key:
+            raise ValueError("Managed chat authorization required")
         key = spec["session_id"]
         previous = self.pending.get(key)
         if previous and previous.settlement() == "pending":
@@ -88,7 +109,7 @@ class ChatAdapter:
         progress = self.pending[key] = chat_progress.Progress(spec["run_id"])
         token = chat_progress.current.set(progress)
         try:
-            result = await self._run(spec, emit, ask)
+            result = await self._run(spec, emit, ask, model_key)
             if progress.request_id is not None and not progress.completed:
                 raise RuntimeError("Native completion unconfirmed")
             return result
@@ -106,7 +127,7 @@ class ChatAdapter:
             chat_progress.current.reset(token)
             self.cancelled.discard(key)
 
-    async def _run(self, spec, emit, ask):
+    async def _run(self, spec, emit, ask, model_key):
         from .managed_chat import failure_code, file_instruction, safe_text
 
         if spec["session_id"] in self.cancelled:
@@ -296,6 +317,7 @@ class ChatAdapter:
                                  and (spec.get('options') or {}).get('sandbox') == 'danger-full-access' else 'ask'),
                 before_submit=lambda: self.check_cancelled(spec["session_id"]),
                 **({"model": spec["model"]} if spec.get("model") else {}),
+                **({"model_key": model_key} if model_key is not None else {}),
             )
         except CodexTurnFailed as exc:
             return {
