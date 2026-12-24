@@ -488,7 +488,7 @@ class ScheduleStore:
         self.db.execute("UPDATE runs SET catchup_run_id=? WHERE job_id=? AND status='missed' AND source!='paused' AND catchup_run_id IS NULL", (run_id, job['id']))
         return run_id
 
-    def _materialize_job(self, job, now, grace=GRACE_SECONDS):
+    def _materialize_job(self, job, now, grace=GRACE_SECONDS, *, skip=False):
         if self._limit_reason(job, now) == 'max_runs':
             self._stop_job(job, 'max_runs', now)
             return
@@ -520,7 +520,7 @@ class ScheduleStore:
             if next_due is not None and job['end_at'] is not None and next_due > job['end_at']:
                 next_due = None
             caught_up = next_due is None or next_due > now
-            on_time = caught_up and last >= now - grace and not active
+            on_time = not skip and caught_up and last >= now - grace and not active
             missed_count = count - int(on_time)
             if missed_count:
                 if on_time and schedule['kind'] == 'interval':
@@ -529,7 +529,8 @@ class ScheduleStore:
                     missed_last = croniter(schedule['expression'], datetime.fromtimestamp(last, ZoneInfo(schedule['timezone']))).get_prev(datetime).timestamp()
                 else:
                     missed_last = last
-                self._insert_run(job, 'missed', 'schedule', first, missed_last, missed_count, now)
+                # A denied occurrence, like a paused slot, cannot be auto-replayed.
+                self._insert_run(job, 'missed', 'paused' if skip else 'schedule', first, missed_last, missed_count, now)
             self.db.execute('UPDATE jobs SET next_run=? WHERE id=?', (next_due, job['id']))
             job['next_run'] = next_due
             if on_time:
@@ -540,13 +541,13 @@ class ScheduleStore:
                     self._insert_run(job, 'pending', 'schedule', last, last, 1, now)
         if self._limit_reason(job, now) and job['next_run'] is None:
             self._stop_job(job, 'end_at', now)
-        elif job['catch_up'] and (job['next_run'] is None or job['next_run'] > now):
+        elif not skip and job['catch_up'] and (job['next_run'] is None or job['next_run'] > now):
             self._coalesce(job, now)
 
-    def _materialize_safely(self, job, now, grace=GRACE_SECONDS):
+    def _materialize_safely(self, job, now, grace=GRACE_SECONDS, *, skip=False):
         self.db.execute('SAVEPOINT materialize_job')
         try:
-            self._materialize_job(job, now, grace)
+            self._materialize_job(job, now, grace, skip=skip)
             return True
         except (ValueError, ZoneInfoNotFoundError, OverflowError):
             self.db.execute('ROLLBACK TO materialize_job')
@@ -787,7 +788,7 @@ class ScheduleStore:
     def cancellation_requested(self, run_id):
         return bool(self.db.execute('SELECT 1 FROM external_cancellations c JOIN external_occurrences o ON o.job_id=c.job_id AND o.revision=c.revision AND o.due=c.due WHERE o.run_id=?', (run_id,)).fetchone())
 
-    def accept_occurrence(self, job_id, revision, occurrence_id, due, now=None, *, admitted_at=None):
+    def accept_occurrence(self, job_id, revision, occurrence_id, due, now=None, *, admitted_at=None, skip=False):
         """Deduplicate dispatch before using the native catch-up and execution rules."""
         now, due = timestamp(now), occurrence_time(due)
         if (not self.external_timer() or type(revision) is not int or revision < 1
@@ -827,7 +828,19 @@ class ScheduleStore:
             admitted = timestamp(admitted_at) if admitted_at is not None else now
             if not due <= admitted <= now:
                 raise ValueError('Invalid admission time')
-            if not requested:
+            if skip:
+                # Only the scoped controller can refuse admission before any
+                # launch. Advance the native timer and save the receipt together.
+                if not self._scoped_dispatch():
+                    raise ValueError('Scoped schedule required')
+                if requested:
+                    self.db.execute("""UPDATE runs SET status='failed',finished_at=?,
+                        error='Model access unavailable. Restore access before retrying.'
+                        WHERE id=? AND status='pending'""", (now, active['id']))
+                else:
+                    self._materialize_safely(job, now, skip=True)
+                active = None
+            elif not requested:
                 self._materialize_safely(job, now, grace=900)
                 active = self._active(job_id)
                 if active and not job['catch_up'] and now > due + 900:

@@ -114,6 +114,11 @@ class ManagedControl:
             if action == 'quarantine_schedule' and set(data) in (fields | {'occurrence_id', 'due'}, fields | {'occurrence_id', 'due', 'admitted_at'}):
                 receipt = store.quarantine_occurrence(data['job_id'], data['revision'], data['occurrence_id'], data['due'])
                 return _schedule_status(receipt)
+            if (action == 'cancel_schedule' and data.get('skip') is True
+                    and set(data) == fields | {'occurrence_id', 'due', 'skip'}):
+                receipt = store.accept_occurrence(data['job_id'], data['revision'], data['occurrence_id'],
+                                                  data['due'], skip=True)
+                return _schedule_status(receipt)
             if action == 'cancel_schedule' and set(data) in (fields | {'occurrence_id', 'due'}, fields | {'occurrence_id', 'due', 'admitted_at'}):
                 receipt = store.cancel_occurrence(data['job_id'], data['revision'], data['occurrence_id'], data['due'])
                 return _schedule_status(receipt)
