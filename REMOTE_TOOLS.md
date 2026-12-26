@@ -53,3 +53,10 @@ explicit YOLO sessions retain their selected native policy. The native contract
 suite qualifies Codex 0.163.0. Older hosts without stable metadata cannot execute
 remote calls. `inkbox_get_email` and `inkbox_get_call` also delegate to their remote
 read equivalents. Vault decryption/TOTP and durable schedules remain local.
+
+### Choosing an email audience
+
+For a final email answer, use `inkbox_reply_current` with
+`{"text":"Thanks","audience":"sender"}` to reply only to the original sender.
+Omitting `audience` or choosing `"all"` keeps reply-all. Reuse the same text
+and audience on retry. Do not follow a final send with a separate confirmation.

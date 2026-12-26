@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.55 (unreleased)
+
+- Choose sender-only delivery for final email replies with `inkbox_reply_current`. The default remains reply-all.
+
 ## 0.2.54 (unreleased)
 
 - Use the shared SDK to validate conversation deliveries and prepare temporary context.
