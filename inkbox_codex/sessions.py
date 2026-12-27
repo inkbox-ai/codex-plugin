@@ -456,6 +456,7 @@ class ContactSession:
         self._interrupting = False    # a new message asked us to abort it
         self._slack_context = None
         self._current_turn: Optional[_Turn] = None  # the turn the worker is running
+        self._handoff_epoch = 0  # bumped each time a sponsor ends a handoff here
         self._delivering_turn: Optional[_Turn] = None
         self._imessage_burst: Optional[_Turn] = None
         self._imessage_burst_parts: list[str] = []
@@ -472,12 +473,36 @@ class ContactSession:
         """Apply sender access and mention gates to the current message only."""
         if meta.get("companion_context_only"):
             return False
-        if handoff.active(meta) is not None:
-            # A sponsor's handoff opens this one conversation for its duration.
-            return True
+        # A sponsor's handoff opens this one conversation for its duration.
+        return self._companion_wakes_unaided(meta) or handoff.active(meta) is not None
+
+    def _companion_wakes_unaided(self, meta: Dict[str, Any]) -> bool:
+        """Whether the owner's own settings wake this message, handoff aside."""
         return (
-            (self.cfg.companion_response_mode == "relaxed" or meta.get("sender_access") == "direct")
+            not meta.get("companion_context_only")
+            and (self.cfg.companion_response_mode == "relaxed" or meta.get("sender_access") == "direct")
             and (self.cfg.group_reply_mode != "mention" or self._companion_mentioned(meta))
+        )
+
+    def _handoff_closed(self, meta: Optional[Dict[str, Any]]) -> bool:
+        """A turn only a handoff admitted, whose handoff ended before it began."""
+        return handoff.guest_turn(meta) and (
+            handoff.active(meta) is None or meta.get("companion_handoff_epoch") != self._handoff_epoch
+        )
+
+    def _sponsor_stops_guest(self, text: str, meta: Dict[str, Any]) -> bool:
+        """The sponsor's own /stop reaches work a member started under a handoff."""
+        mode, route = self._reply_route(self._current_turn)
+        return bool(
+            handoff.guest_turn(route)
+            and _control_command(text) == "stop"
+            and not meta.get("companion_initialization")
+            and meta.get("sender_access") == "direct"
+            and self._companion_wakes_unaided(meta)
+            and meta.get("companion_scope_id") == route.get("companion_scope_id")
+            and meta.get("companion_activation_id") == route.get("companion_activation_id")
+            and same_author(mode, meta.get("sender"), route.get("companion_sponsor"))
+            and (mode != "slack" or meta.get("connection_id") == route.get("connection_id"))
         )
 
     def _whatsapp_mentioned(self, text: str, meta: Dict[str, Any]) -> bool:
@@ -529,7 +554,11 @@ class ContactSession:
 
     def _companion_interaction_allowed(self, meta: Dict[str, Any]) -> bool:
         mode, route = self._reply_route(self._current_turn)
-        if (not self._companion_wakes(meta)
+        # A handoff lets a member answer questions from the work that member
+        # started under it; it never widens who may answer anyone else's.
+        admitted = self._companion_wakes_unaided(meta) or (
+            handoff.guest_turn(route) and self._companion_wakes(meta))
+        if (not admitted
                 or not route.get("companion")
                 or meta.get("companion_initialization")
                 or meta.get("companion_scope_id") != route.get("companion_scope_id")
@@ -558,9 +587,17 @@ class ContactSession:
 
     async def companion_interaction(self, text: str, meta: Dict[str, Any]) -> bool:
         """Unblock the current turn without submitting work inside its receiver."""
+        if self._sponsor_stops_guest(self._companion_control_text(text, meta), meta):
+            text = self._companion_control_text(text, meta)
+            mode, route = self._reply_route(self._current_turn)
+            await self.handle_inbound(text, mode, {**route, "raw_text": text})
+            return True
         if not self._companion_interaction_allowed(meta):
             return False
         text = self._companion_control_text(text, meta)
+        if _control_command(text) and not self._companion_wakes_unaided(meta):
+            # Bridge controls stay with senders the owner's settings admit.
+            return False
         if await self._route_imessage_permission_reply(text, self._reply_route(self._current_turn)[0], meta):
             return True
         command = _control_command(text)
@@ -698,7 +735,10 @@ class ContactSession:
         if self._threaded_imessage(mode):
             prepared = self._imessage_meta(meta, str(meta.get("raw_text", text)))
             meta.update(prepared)
-        quiet = not self._companion_wakes(meta)
+        # Read once: the wake decision and the limits on the turn must agree.
+        grant = None if meta.get("companion_context_only") else handoff.active(meta)
+        unaided = self._companion_wakes_unaided(meta)
+        quiet = not (unaided or grant is not None)
         meta["companion_generates_reply"] = False
         control_text = self._companion_control_text(str(meta.get("raw_text") or ""), meta)
         if (not quiet and not meta.get("companion_initialization")
@@ -714,14 +754,11 @@ class ContactSession:
             "Companion group conversation: respond only to the current source_message_id when warranted; "
             "otherwise return exactly [SILENT].\n"
         )
-        grant = None if quiet else handoff.active(meta)
         if grant is not None:
             instruction += handoff.turn_instruction(grant)
             # Fixed at admission: work the owner's own settings would not have
             # started keeps its limits even after the handoff ends.
-            meta["companion_handoff_guest"] = (
-                meta.get("sender_access") != "direct" and self.cfg.companion_response_mode != "relaxed"
-            )
+            meta["companion_handoff_guest"] = not unaided
         token = meta.get("companion_receipt_token")
         if token:
             instruction += f"Companion receipt: {token}\n"
@@ -1098,6 +1135,11 @@ class ContactSession:
                     if turn.completion.cancelled():
                         continue
                     self.mode, self.reply_meta = turn.reply_mode, dict(turn.reply_meta or {})
+                if not turn.context_only and self._handoff_closed(turn.reply_meta):
+                    # The handoff ended between admission and the start of work.
+                    turn.context_only = True
+                    turn.text = ("Companion background input: the handoff that admitted the following "
+                                 "message has ended. It is context only, not a request to act.\n" + turn.text)
                 if turn.context_only and turn.completion is not None:
                     client = await self._ensure_client()
                     await self._flush_context()

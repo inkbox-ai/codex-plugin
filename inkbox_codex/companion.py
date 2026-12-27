@@ -10,7 +10,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
 import signal
 import sqlite3
 import time
@@ -273,6 +272,10 @@ class Inbox:
                 expires_at REAL NOT NULL, instruction TEXT NOT NULL,
                 PRIMARY KEY(scope, activation)
             );
+            CREATE TABLE IF NOT EXISTS handoff_stops (
+                scope TEXT NOT NULL, activation TEXT NOT NULL, through INTEGER NOT NULL,
+                PRIMARY KEY(scope, activation)
+            );
         """)
         if "received_at" not in {row[1] for row in self.db.execute("PRAGMA table_info(events)")}:
             self.db.execute("ALTER TABLE events ADD COLUMN received_at REAL")
@@ -405,9 +408,23 @@ class Inbox:
                         (event.scope, event.activation, sponsor, expires_at, instruction))
 
     def end_handoff_now(self, event: Event) -> None:
-        """Close a running handoff on arrival; its queued command still answers."""
+        """Close a running handoff on arrival; its queued command still answers.
+
+        Also fences any earlier /handoff still waiting in the queue, so it
+        cannot open the conversation after this command was received.
+        """
         self.db.execute("UPDATE handoffs SET expires_at=? WHERE scope=? AND activation=? AND expires_at>?",
                         (handoff.ENDED, event.scope, event.activation, time.time()))
+        self.db.execute(
+            "INSERT INTO handoff_stops VALUES(?,?,?) ON CONFLICT(scope,activation) "
+            "DO UPDATE SET through=max(through,excluded.through)",
+            (event.scope, event.activation, event.sequence))
+
+    def handoff_stopped_after(self, event: Event) -> bool:
+        """Whether a later /handoff off arrived before this command was applied."""
+        row = self.db.execute("SELECT through FROM handoff_stops WHERE scope=? AND activation=?",
+                              (event.scope, event.activation)).fetchone()
+        return row is not None and row[0] > event.sequence
 
     def stop_handoff(self, event: Event) -> bool:
         """Remove this activation's handoff inside the caller's transaction.
@@ -532,6 +549,7 @@ class Receiver:
                     if command.action == "stop" and not command.error:
                         with self.inbox.db:
                             self.inbox.end_handoff_now(event)
+                        session._handoff_epoch += 1  # also stops work admitted but not yet begun
                         running = session._current_turn
                         if running is not None and handoff.guest_turn(running.reply_meta):
                             await session._cancel_pending_turn()
@@ -743,6 +761,21 @@ class Receiver:
         if saved_thread:
             session.resume_session_id = saved_thread[0]
         pending_reply = self.inbox.db.execute("SELECT 1 FROM replies WHERE event_id=?", (event.event_id,)).fetchone()
+        if journal and not pending_reply and json.loads(journal[2]).get("companion_handoff_command") is True:
+            # A /handoff needs no model answer: apply it now and answer it.
+            saved = json.loads(journal[2])
+            command = self._handoff_command(session, event, {**saved, "companion_context_only": False})
+            if command is not None:
+                self._settle_submission(event, None, saved, source_ids=json.loads(journal[3]),
+                                        trigger=json.loads(journal[4]) if journal[4] else None, command=command)
+                with self.inbox.db:
+                    self.inbox.db.execute(
+                        "INSERT INTO recovery_actions(event_id,action,previous_state,next_state,reason,created_at) VALUES(?,?,?,?,?,?)",
+                        (event.event_id, "auto_recover", "uncertain",
+                         self.inbox.db.execute("SELECT state FROM events WHERE event_id=?", (event.event_id,)).fetchone()[0],
+                         "Applied an interrupted handoff command", time.time()),
+                    )
+                return
         if journal and not pending_reply and json.loads(journal[2]).get("companion_generates_reply") is True:
             answer = await recover_saved_answer(self.cfg, journal[0], journal[1])
             if answer is not None:
@@ -1007,8 +1040,10 @@ class Receiver:
             # The command is recorded as background for the conversation and is
             # answered here, so it never depends on a model turn.
             meta["companion_context_only"] = True
+            meta["companion_handoff_command"] = True
         async with self.activity(event, meta):
             # A handoff ended while this input was being prepared no longer applies.
+            meta["companion_handoff_epoch"] = session._handoff_epoch
             meta["companion_handoff"] = self.inbox.handoff(event)
             reply = await session.submit_companion(text, event.mode, meta, before_submit=before_submit)
             self._settle_submission(event, reply, meta, trigger=trigger, source_ids=source_ids, command=command)
@@ -1023,8 +1058,8 @@ class Receiver:
             return None
         text = session._companion_control_text(str(meta.get("raw_text") or ""), meta)
         if event.channel == "mail":
-            # Signatures and quoted replies below the first block are not the command.
-            text = re.split(r"\r?\n[ \t]*\r?\n", text.strip(), maxsplit=1)[0]
+            # Signatures and quoted replies are not the command.
+            text = handoff.mail_command(text)
         return handoff.parse(text)
 
     def _apply_handoff(self, event, meta, command):
@@ -1034,9 +1069,19 @@ class Receiver:
         if command.error:
             return command.error
         if command.action == "stop":
-            return ("Handoff ended. Only your messages can start work here again."
+            return ("Handoff ended. This conversation is back to its usual rules."
                     if self.inbox.stop_handoff(event) else "No handoff is running in this conversation.")
-        expires_at = time.time() + command.minutes * 60
+        if self.inbox.handoff_stopped_after(event):
+            # Leave a closed marker so that later command still reports the end.
+            self.inbox.start_handoff(event, meta["companion_sponsor"], handoff.ENDED, command.instruction)
+            return "That handoff was not started, because you ended it with a later /handoff off."
+        # The clock runs from when the command arrived, not from when a busy
+        # or restarted bridge got to it.
+        received = self.inbox.db.execute("SELECT received_at FROM events WHERE event_id=?",
+                                         (event.event_id,)).fetchone()
+        expires_at = (received[0] if received else time.time()) + command.minutes * 60
+        if expires_at <= time.time():
+            return "That handoff's time had already passed before I could start it. Send /handoff again."
         self.inbox.start_handoff(event, meta["companion_sponsor"], expires_at, command.instruction)
         return handoff.started_text(command.minutes, expires_at, command.instruction)
 
