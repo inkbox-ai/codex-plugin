@@ -53,3 +53,19 @@ explicit YOLO sessions retain their selected native policy. The native contract
 suite qualifies Codex 0.163.0. Older hosts without stable metadata cannot execute
 remote calls. `inkbox_get_email` and `inkbox_get_call` also delegate to their remote
 read equivalents. Vault decryption/TOTP and durable schedules remain local.
+
+### Choosing an email audience
+
+For a final email answer, use `inkbox_reply_current` with
+`{"text":"Thanks","audience":"sender"}` to use only the sender's reply address (including Reply-To).
+Omitting `audience` or choosing `"all"` keeps reply-all. Reuse the same text
+and audience on retry. Do not follow a final send with a separate confirmation.
+
+A direct `inkbox_email_reply` to this message also counts as final. If the request
+was submitted but delivery is uncertain, the automatic reply is withheld.
+Use a separate send for progress updates or unrelated messages.
+
+If a reply is explicitly rejected for a recipient mismatch, correct the recipients
+and retry. A rejected sender-only reply never becomes an automatic group reply.
+If delivery is uncertain, check the sent messages before taking further action.
+Retry state can expire. Never start a new send to resolve an unknown outcome. An earlier accepted reply never sends a second body.

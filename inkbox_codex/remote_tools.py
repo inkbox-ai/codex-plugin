@@ -145,6 +145,12 @@ class RemoteTools:
                 lambda: validate(origin),
             )
         journal_name = hashlib.sha256(thread_id.encode()).hexdigest() + ".sqlite"
+        if name == "inkbox_email_reply" and origin and terminal_reply.current_email(origin.get("reply_source"), arguments):
+            path = self.root / ("reply-" + hashlib.sha256(origin["chat_id"].encode()).hexdigest() + ".sqlite")
+            return await terminal_reply.direct_reply(
+                self.remote, origin["reply_source"], arguments, path, lambda: validate(origin),
+                call_identity=operation_id, journal_path=self.root / journal_name,
+            )
         return await self.remote.call(
             COMPATIBILITY_NAMES.get(name, name),
             compatibility_arguments(name, arguments),
