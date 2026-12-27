@@ -1578,7 +1578,7 @@ class ContactSession:
             # A failure after the agent's reply went out does not undo the reply.
             if turn.future is None and isinstance(exc, CodexTurnFailed):
                 reply_state = self._reply_settlement(turn)
-                if reply_state == "accepted":
+                if reply_state in ("accepted", "withheld"):
                     return
                 if reply_state == "uncertain":
                     raise _TerminalReplyUncertain("Terminal reply delivery could not be confirmed") from exc

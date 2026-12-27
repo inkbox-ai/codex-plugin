@@ -1,9 +1,15 @@
 # Changelog
 
-## 0.2.55 (unreleased)
+## 0.2.56 (unreleased)
 
 - Skip a hosted occurrence when model access is unavailable and keep the recurring job scheduled.
 - Keep the original reply address for reminders scheduled from a direct email. Preserve manual runs, retries and catch-up for hosted schedules.
+
+## 0.2.55 (unreleased)
+
+- Choose sender-only delivery for final email replies with `inkbox_reply_current`. The default remains reply-all.
+- A direct reply to the current email counts as the final answer. Use a separate send for progress updates.
+- Retry a corrected email after a confirmed rejection. An uncertain send still suppresses automatic follow-ups.
 
 ## 0.2.54 (unreleased)
 
