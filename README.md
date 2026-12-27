@@ -508,22 +508,35 @@ conversation for a limited time, without changing your settings anywhere else:
 - **What it changes.** Until it ends, any message in that conversation can start
   a turn, whatever the sender's access, and without a mention. The agent still
   decides whether a reply is warranted. Other conversations keep the table above.
-- **Length.** A leading number is the length in minutes, from 1 to 1440; the
-  default is 30. `45m`, `45 min` and `45 minutes` also work. Sending `/handoff`
-  again replaces the running handoff and restarts its clock.
-- **Instruction.** Text after the length is given to the agent on every turn of
-  the handoff as its only job, with a direction not to deviate from it and to
-  decline anything outside it. This guides the agent; it does not remove tools.
-- **Approvals.** Work started by someone other than a direct-access sender can
-  never ask the group to approve an action. Command, file-change, permission and
-  tool approvals are declined without a prompt; tools you already approve
-  automatically keep working. Your own turns ask you as usual.
-- **Ending.** It ends at its time limit, on `/handoff off` (`stop`, `end` and
-  `cancel` also work), or when the conversation gets a new activation, for
-  example after its members change. `/handoff off` also stops work a guest
-  started that is still running. The bridge answers each command itself with the
-  end time, so the group can see when it is open; no notice is sent at expiry.
+- **Length.** A leading number is the length, from 1 to 1440 minutes; the
+  default is 30. `45m`, `45 min`, `2h` and `2 hours` also work. A number the
+  bridge cannot read as a length (`1.5`, `90s`) is refused rather than guessed.
+  Sending `/handoff` again replaces the running handoff and restarts its clock.
+- **Instruction.** Text after the length, up to 1000 characters, is given to the
+  agent on every turn of the handoff as its only job, with a direction not to
+  deviate from it and to decline anything outside it. This guides the agent; it
+  does not remove tools. In email, only the first paragraph is read, so a
+  signature or quoted thread never becomes part of it.
+- **Approvals.** Work that only the handoff allowed to start can never ask the
+  group to approve an action, even after the handoff is over. Command,
+  file-change and permission approvals, tool approvals, confirmation forms and
+  sign-in steps are declined without a prompt. Three things still apply to that
+  work: tools you approve automatically, anything you allowed "for this session"
+  earlier in the same conversation, and hosted agents, which approve
+  automatically. Start a fresh conversation with `/new` first if you granted
+  session-wide approvals you do not want a guest to reuse. Your own turns ask you
+  as usual. In Relaxed mode, sponsored senders keep the rights they already have.
+- **Ending.** It ends at its time limit, on `/handoff off`, or when the
+  conversation gets a new activation, for example after its members change.
+  `/handoff off` takes effect as soon as it arrives and also stops work a guest
+  started that is still running; `off` may be followed by other words, and
+  `/handoff stop`, `end` or `cancel` on their own work too. Work a guest started
+  before the time limit is allowed to finish. The bridge answers each command
+  itself with the end time, so the group can see when it is open; no notice is
+  sent at expiry.
 - A handoff is stored with the conversation's receipts and survives a restart.
+  It is recorded together with the command's receipt, so a command that fails to
+  be recorded neither opens the conversation nor is answered.
 
 - Sessions are isolated by API environment, identity, channel, server scope, and
   activation, separate from ordinary contact sessions. A new activation starts

@@ -2,7 +2,7 @@
 
 ## 0.2.54 (unreleased)
 
-- Add `/handoff` for Companion group conversations. The sponsor sends `/handoff`, `/handoff 45` or `/handoff 45 <instruction>` to let everyone in that one conversation start work for a limited time (30 minutes by default, up to 1440), and `/handoff off` to end it. While it runs, messages there start turns regardless of sender access or mentions; an instruction is given to the agent on every turn as its only job. Work started by a guest cannot ask the group for approvals. Other conversations and the saved response settings are unchanged.
+- Add `/handoff` for Companion group conversations. The sponsor sends `/handoff`, `/handoff 45` or `/handoff 45 <instruction>` to let everyone in that one conversation start work for a limited time (30 minutes by default, up to 1440), and `/handoff off` to end it. While it runs, messages there start turns regardless of sender access or mentions; an instruction is given to the agent on every turn as its only job. Work that only a handoff allowed to start cannot ask the group for approvals, confirmations or sign-in steps, including after the handoff ends. Other conversations and the saved response settings are unchanged.
 - Use the shared SDK to validate conversation deliveries and prepare temporary context.
 - If a conversation changes before a queued message can start, the message fails without sending a reply.
 - Add support for scoped conversation turns in compatible hosted environments. Earlier messages are supplied separately from the live request. Isolated task replies stay on the incoming task.
