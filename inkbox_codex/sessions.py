@@ -713,6 +713,11 @@ class ContactSession:
         grant = None if quiet else handoff.active(meta)
         if grant is not None:
             instruction += handoff.turn_instruction(grant)
+            # Fixed at admission: work the owner's own settings would not have
+            # started keeps its limits even after the handoff ends.
+            meta["companion_handoff_guest"] = (
+                meta.get("sender_access") != "direct" and self.cfg.companion_response_mode != "relaxed"
+            )
         token = meta.get("companion_receipt_token")
         if token:
             instruction += f"Companion receipt: {token}\n"
@@ -1985,9 +1990,10 @@ class ContactSession:
         that would need a person's approval is declined without asking the group.
         """
         if method == "mcpServer/elicitation/request":
-            if not is_approval(params):
-                return None
-            if self.cfg.auto_approve_inkbox_tools and _is_inkbox_mcp_tool_elicitation(params):
+            # Confirmation forms and sign-in steps count too: a member's answer
+            # must not accept anything on the owner's behalf.
+            if (is_approval(params) and self.cfg.auto_approve_inkbox_tools
+                    and _is_inkbox_mcp_tool_elicitation(params)):
                 return None
             return elicitation_response(params, None)
         if method == "item/permissions/requestApproval":

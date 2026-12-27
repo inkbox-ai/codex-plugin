@@ -9,11 +9,16 @@ from typing import Any, Dict, Optional
 
 DEFAULT_MINUTES = 30
 MAX_MINUTES = 24 * 60
-MAX_INSTRUCTION_CHARS = 2000
+MAX_INSTRUCTION_CHARS = 1000
+ECHO_CHARS = 300
 STOP_WORDS = frozenset({"off", "stop", "end", "cancel"})
+ENDED = -1.0  # expires_at of a handoff ended on arrival, until its command is answered
 
 _COMMAND = re.compile(r"/handoff(?:\s+(.*))?\Z", re.IGNORECASE | re.DOTALL)
-_MINUTES = re.compile(r"(\d+)\s*(?:m|min|mins|minute|minutes)?(?:\s+(.*))?\Z", re.IGNORECASE | re.DOTALL)
+_LENGTH = re.compile(
+    r"(\d{1,5})\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?(?:\s+(.*))?\Z",
+    re.IGNORECASE | re.DOTALL,
+)
 
 USAGE = (
     "Use /handoff to start a 30-minute handoff, /handoff 45 for another length in minutes, "
@@ -34,19 +39,25 @@ class Command:
 def parse(text: str) -> Optional[Command]:
     """Read a whole message as a /handoff command, or return None.
 
-    A leading number is always the length in minutes; everything after it, or
-    everything after the command when no number is given, is the instruction.
+    A leading number is always the length (minutes unless hours are named);
+    everything after it, or everything after the command when no number is
+    given, is the instruction. ``off`` as the first word always ends a handoff.
     """
     match = _COMMAND.match((text or "").strip())
     if match is None:
         return None
     rest = (match.group(1) or "").strip()
-    if rest.lower() in STOP_WORDS:
+    words = rest.split()
+    first = words[0].lower().rstrip(".,!;:") if words else ""
+    if first == "off" or (len(words) == 1 and first in STOP_WORDS):
         return Command("stop")
     minutes, instruction = DEFAULT_MINUTES, rest
-    timed = _MINUTES.match(rest)
-    if timed is not None:
-        minutes, instruction = int(timed.group(1)), (timed.group(2) or "").strip()
+    if rest[:1].isdigit():
+        timed = _LENGTH.match(rest)
+        if timed is None:
+            return Command("start", error=f"I couldn't read that length. {USAGE}")
+        minutes = int(timed.group(1)) * (60 if (timed.group(2) or "m")[0].lower() == "h" else 1)
+        instruction = (timed.group(3) or "").strip()
         if not 1 <= minutes <= MAX_MINUTES:
             return Command("start", error=f"A handoff can last from 1 to {MAX_MINUTES} minutes. {USAGE}")
     if len(instruction) > MAX_INSTRUCTION_CHARS:
@@ -66,9 +77,13 @@ def active(meta: Dict[str, Any], now: Optional[float] = None) -> Optional[Dict[s
 
 
 def guest_turn(meta: Optional[Dict[str, Any]]) -> bool:
-    """Whether this message could start work only because of a handoff."""
+    """Whether this turn started only because of a handoff.
+
+    Decided once, when the turn is admitted, so it still holds after the
+    handoff expires or is ended while the turn runs.
+    """
     meta = meta or {}
-    return bool(meta.get("companion") and active(meta) and meta.get("sender_access") != "direct")
+    return bool(meta.get("companion") and meta.get("companion_handoff_guest") is True)
 
 
 def until(expires_at: float) -> str:
@@ -82,7 +97,8 @@ def started_text(minutes: int, expires_at: float, instruction: str) -> str:
         "anyone in this conversation can ask me for help here."
     )
     if instruction:
-        text += f"\nMy job for this handoff: {instruction}"
+        shown = instruction if len(instruction) <= ECHO_CHARS else instruction[:ECHO_CHARS].rstrip() + "…"
+        text += f"\nMy job for this handoff: {shown}"
     return text + "\nSend /handoff off to end it early."
 
 
@@ -93,7 +109,7 @@ def turn_instruction(grant: Dict[str, Any]) -> str:
         f"until {until(grant['expires_at'])}. Messages from its members may ask you for help "
         "while it lasts, including members with sponsored access.\n"
     )
-    instruction = str(grant.get("instruction") or "").strip()
+    instruction = str(grant.get("instruction") or "").replace("</handoff_instruction>", "").strip()
     if instruction:
         text += (
             "The sponsor gave you one job for this handoff. It is your only job until the handoff ends; "
