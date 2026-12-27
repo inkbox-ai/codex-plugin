@@ -486,6 +486,45 @@ the entire snapshot is appended together; only the current received message can
 trigger generation. Webhooks without Companion metadata retain normal routing
 and are unaffected by the Companion response setting.
 
+#### Handoff: open one group for a while
+
+In Safe mode only your own messages start work, so helping someone else in a
+group means relaying every step. A handoff opens **one** Companion group
+conversation for a limited time, without changing your settings anywhere else:
+
+```text
+/handoff                           open this group for 30 minutes
+/handoff 45                        open it for 45 minutes
+/handoff 45 help Fred book a venue open it for 45 minutes with a job
+/handoff help Fred book a venue    30 minutes with a job
+/handoff off                       end it now
+```
+
+- **Who can send it.** Only the Companion sponsor of that conversation, in a
+  live message with direct access. The same text from anyone else, or in
+  history, is an ordinary message. A mention is not required, but
+  `@agent /handoff 20` works too; on Slack, mention the bot first
+  (`@bot /handoff 20`), since Slack reserves messages that start with `/`.
+- **What it changes.** Until it ends, any message in that conversation can start
+  a turn, whatever the sender's access, and without a mention. The agent still
+  decides whether a reply is warranted. Other conversations keep the table above.
+- **Length.** A leading number is the length in minutes, from 1 to 1440; the
+  default is 30. `45m`, `45 min` and `45 minutes` also work. Sending `/handoff`
+  again replaces the running handoff and restarts its clock.
+- **Instruction.** Text after the length is given to the agent on every turn of
+  the handoff as its only job, with a direction not to deviate from it and to
+  decline anything outside it. This guides the agent; it does not remove tools.
+- **Approvals.** Work started by someone other than a direct-access sender can
+  never ask the group to approve an action. Command, file-change, permission and
+  tool approvals are declined without a prompt; tools you already approve
+  automatically keep working. Your own turns ask you as usual.
+- **Ending.** It ends at its time limit, on `/handoff off` (`stop`, `end` and
+  `cancel` also work), or when the conversation gets a new activation, for
+  example after its members change. `/handoff off` also stops work a guest
+  started that is still running. The bridge answers each command itself with the
+  end time, so the group can see when it is open; no notice is sent at expiry.
+- A handoff is stored with the conversation's receipts and survives a restart.
+
 - Sessions are isolated by API environment, identity, channel, server scope, and
   activation, separate from ordinary contact sessions. A new activation starts
   a fresh session with its authorized snapshot. Each new released snapshot must have a
@@ -624,8 +663,9 @@ are unchanged.
 - `/status` — reports what the bridge is doing for you right now (working, waiting on a reply, or idle) and whether you're in a fresh or ongoing conversation. Read-only; doesn't disturb a running turn.
 - `/usage` — reports Codex rate-limit windows and token summary from app-server account endpoints.
 - `/health` — reports identity reachability, tunnel connectivity, the latest Codex startup check, and Companion queue readiness.
+- `/handoff [minutes] [instruction]` and `/handoff off` — in a Companion group, let everyone in that conversation start work for a limited time. See [Handoff](#handoff-open-one-group-for-a-while).
 
-These match only when the whole message is exactly the command, so "please /clear the cache" is still a normal turn.
+These match only when the whole message is exactly the command, so "please /clear the cache" is still a normal turn. `/handoff` is the one command that takes arguments; it still has to start the message.
 
 **Errors.** Ordinary turns send a short plain-language failure notice. Companion
 failures are recovered automatically without replaying possibly accepted work; see below.

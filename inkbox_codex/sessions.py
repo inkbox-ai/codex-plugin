@@ -27,6 +27,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 
 try:
     from . import chat_progress
+    from . import handoff
     from . import managed_work, turn_report
     from .codex_client import CodexAppServerClient, CodexAppServerError, CodexTurnFailed, CodexTurnResult
     from .companion import same_author
@@ -46,6 +47,7 @@ try:
     from .prompts import build_channel_prompt, frame_inbound, mentions_agent
 except ImportError:  # pragma: no cover - direct local import/test fallback
     import chat_progress
+    import handoff
     import managed_work
     import turn_report
     from codex_client import CodexAppServerClient, CodexAppServerError, CodexTurnFailed, CodexTurnResult
@@ -468,9 +470,13 @@ class ContactSession:
 
     def _companion_wakes(self, meta: Dict[str, Any]) -> bool:
         """Apply sender access and mention gates to the current message only."""
+        if meta.get("companion_context_only"):
+            return False
+        if handoff.active(meta) is not None:
+            # A sponsor's handoff opens this one conversation for its duration.
+            return True
         return (
-            not meta.get("companion_context_only")
-            and (self.cfg.companion_response_mode == "relaxed" or meta.get("sender_access") == "direct")
+            (self.cfg.companion_response_mode == "relaxed" or meta.get("sender_access") == "direct")
             and (self.cfg.group_reply_mode != "mention" or self._companion_mentioned(meta))
         )
 
@@ -708,6 +714,9 @@ class ContactSession:
             "Companion group conversation: respond only to the current source_message_id when warranted; "
             "otherwise return exactly [SILENT].\n"
         )
+        grant = None if quiet else handoff.active(meta)
+        if grant is not None:
+            instruction += handoff.turn_instruction(grant)
         token = meta.get("companion_receipt_token")
         if token:
             instruction += f"Companion receipt: {token}\n"
@@ -1974,6 +1983,11 @@ class ContactSession:
                 return {"decision": "accept"}
             if method == "item/permissions/requestApproval":
                 return {"permissions": params.get("permissions") or {}, "scope": "turn"}
+        if handoff.guest_turn((self._current_turn.reply_meta if self._current_turn else None)):
+            # A handoff lets members ask for work; it never lets them approve it.
+            refusal = self._refuse_guest_request(method, params)
+            if refusal is not None:
+                return refusal
         if method == "item/tool/requestUserInput":
             questions = list(params.get("questions") or [])
             reply = await self._escalate("poll", format_poll(questions), questions=questions)
@@ -2026,6 +2040,25 @@ class ContactSession:
             return {"decision": _codex_decision(decision)}
 
         raise RuntimeError(f"unsupported Codex app-server request: {method}")
+
+    def _refuse_guest_request(self, method: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Decline an approval raised by a turn only a handoff allowed to start.
+
+        Tools the owner already approves automatically keep working; anything
+        that would need a person's approval is declined without asking the group.
+        """
+        if method == "mcpServer/elicitation/request":
+            if not is_approval(params):
+                return None
+            if self.cfg.auto_approve_inkbox_tools and _is_inkbox_mcp_tool_elicitation(params):
+                return None
+            return elicitation_response(params, None)
+        if method == "item/permissions/requestApproval":
+            return {"permissions": {}, "scope": "turn"}
+        if method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+                      "execCommandApproval", "applyPatchApproval"}:
+            return {"decision": "decline"}
+        return None
 
     async def _escalate(
         self,

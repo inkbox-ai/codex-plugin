@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 
 import httpx
 
+from . import handoff
 from .managed_inbox import boot_id, execution_stopped
 from .codex_client import recover_saved_answer
 from .imessage import source_metadata
@@ -266,6 +267,10 @@ class Inbox:
             CREATE TABLE IF NOT EXISTS recovery_notices (
                 scope TEXT PRIMARY KEY, pending INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS handoffs (
+                scope TEXT PRIMARY KEY, activation TEXT NOT NULL, sponsor TEXT NOT NULL,
+                expires_at REAL NOT NULL, instruction TEXT NOT NULL
+            );
         """)
         if "received_at" not in {row[1] for row in self.db.execute("PRAGMA table_info(events)")}:
             self.db.execute("ALTER TABLE events ADD COLUMN received_at REAL")
@@ -381,6 +386,29 @@ class Inbox:
         return self.db.execute("SELECT trigger_id,sponsor,state FROM activations WHERE scope=? AND activation=?",
                                (event.scope, event.activation)).fetchone()
 
+    def handoff(self, event: Event, now: float | None = None):
+        """The unexpired handoff for this exact conversation and activation."""
+        if not event.activation:
+            return None
+        row = self.db.execute("SELECT expires_at,instruction FROM handoffs WHERE scope=? AND activation=?",
+                              (event.scope, event.activation)).fetchone()
+        if row is None or row[0] <= (time.time() if now is None else now):
+            return None
+        return {"expires_at": row[0], "instruction": row[1]}
+
+    def start_handoff(self, event: Event, sponsor: str, expires_at: float, instruction: str) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM handoffs WHERE expires_at<=?", (time.time(),))
+            self.db.execute("INSERT OR REPLACE INTO handoffs VALUES(?,?,?,?,?)",
+                            (event.scope, event.activation, sponsor, expires_at, instruction))
+
+    def stop_handoff(self, event: Event) -> bool:
+        """End the conversation's handoff; report whether one was still running."""
+        running = self.handoff(event) is not None
+        with self.db:
+            self.db.execute("DELETE FROM handoffs WHERE scope=?", (event.scope,))
+        return running
+
     def recover_receipt(self, event_id: str, *, action: str, reason: str,
                         acknowledge_duplicate_risk: bool = False) -> str:
         """Resolve one receipt while exclusively owning the stopped inbox.
@@ -443,6 +471,8 @@ class Receiver:
         self.retries: dict[str, asyncio.TimerHandle] = {}
         self.attempts: dict[str, int] = {}
         self.recovery_hosts: dict[str, tuple[object, int | None]] = {}
+        # Stop commands applied on arrival, so their queued receipt answers correctly.
+        self.ended_handoffs: set[str] = set()
 
     def resource(self):
         resource = getattr(self.client, "companion", None)
@@ -483,7 +513,17 @@ class Receiver:
         if receipt_state == "pending" and event.phase == "live" and not self.inbox.source_submitted(event):
             session = self.sessions.get(event.session_key(self.namespace))
             if self.author_allowed(event, event.author):
-                if await session.companion_interaction(event.text, self.meta(event)):
+                meta = self.meta(event)
+                command = self._handoff_command(session, event, meta)
+                if command is not None and command.action == "stop" and not command.error:
+                    # Ending a handoff also stops work a member started under it.
+                    # The receipt stays queued so the sponsor still gets an answer.
+                    if self.inbox.stop_handoff(event):
+                        self.ended_handoffs.add(event.event_id)
+                    running = session._current_turn
+                    if running is not None and handoff.guest_turn(running.reply_meta):
+                        await session._cancel_pending_turn()
+                elif await session.companion_interaction(event.text, meta):
                     with self.inbox.db:
                         self.inbox.remember_sources(event, [event.source_id])
                         self.inbox.db.execute("UPDATE events SET state='done' WHERE event_id=?", (event.event_id,))
@@ -851,6 +891,7 @@ class Receiver:
             ).fetchone()),
             "source_message_id": event.source_id,
             "sender_access": event.sender_access,
+            "companion_handoff": self.inbox.handoff(event),
             "companion_reply_context": reply,
             "companion_envelope": event.envelope,
             "conversation_kind": "group", "conversation_id": event.conversation,
@@ -949,10 +990,44 @@ class Receiver:
                 if trigger:
                     self.inbox.db.execute("INSERT INTO activations VALUES(?,?,?,?,?) ON CONFLICT(scope,activation) DO UPDATE SET state=excluded.state",
                                           (event.scope, event.activation, trigger["id"], trigger["author"], "submitting"))
+        handoff_reply = self._apply_handoff(session, event, meta)
+        if handoff_reply is not None:
+            # The command is recorded as background for the conversation and is
+            # answered here, so it never depends on a model turn.
+            meta["companion_context_only"] = True
         async with self.activity(event, meta):
             reply = await session.submit_companion(text, event.mode, meta, before_submit=before_submit)
+            if handoff_reply is not None:
+                reply = handoff_reply
             self._settle_submission(event, reply, meta, trigger=trigger, source_ids=source_ids)
             await self.deliver_reply(event)
+
+    def _handoff_command(self, session, event, meta):
+        """A /handoff written in the current message by its direct-access sponsor."""
+        if (meta.get("companion_context_only") or meta.get("sender_access") != "direct"
+                or not same_author(event.mode, meta.get("sender"), meta.get("companion_sponsor"))
+                or not same_author(event.mode, meta.get("sender"), event.author)
+                or not self.author_allowed(event, event.author)):
+            return None
+        return handoff.parse(session._companion_control_text(str(meta.get("raw_text") or ""), meta))
+
+    def _apply_handoff(self, session, event, meta):
+        """Apply a sponsor's /handoff and return the bridge's own answer, or None."""
+        command = self._handoff_command(session, event, meta)
+        if command is None:
+            return None
+        if not event.activation:
+            return "A handoff needs a Companion group conversation that you started."
+        if command.error:
+            return command.error
+        if command.action == "stop":
+            ended = self.inbox.stop_handoff(event) or event.event_id in self.ended_handoffs
+            self.ended_handoffs.discard(event.event_id)
+            return ("Handoff ended. Only your messages can start work here again."
+                    if ended else "No handoff is running in this conversation.")
+        expires_at = time.time() + command.minutes * 60
+        self.inbox.start_handoff(event, meta["companion_sponsor"], expires_at, command.instruction)
+        return handoff.started_text(command.minutes, expires_at, command.instruction)
 
     def _settle_submission(self, event, reply, meta, *, trigger=None, source_ids=None):
         # Initialization and its receipt transition atomically. Live-first needs
