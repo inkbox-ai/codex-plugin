@@ -20,6 +20,13 @@ _LENGTH = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+_WRAPPER = re.compile(r"<\s*/?\s*handoff_instruction\s*>", re.IGNORECASE)
+# Where a mail client's quoted thread or a signature begins.
+_MAIL_TAIL = re.compile(
+    r"^[ \t]*(?:>|--[ \t]*$|-{3,}|_{3,}|(?:From|Sent|To|Cc|Subject|Date):|On\s.*(?:\bwrote\b|\d{4}))",
+    re.IGNORECASE | re.MULTILINE,
+)
+
 USAGE = (
     "Use /handoff to start a 30-minute handoff, /handoff 45 for another length in minutes, "
     "/handoff 45 <instruction> to add what I should work on, or /handoff off to end it."
@@ -52,6 +59,8 @@ def parse(text: str) -> Optional[Command]:
     if first == "off" or (len(words) == 1 and first in STOP_WORDS):
         return Command("stop")
     minutes, instruction = DEFAULT_MINUTES, rest
+    if re.match(r"[-+]\d", rest):
+        return Command("start", error=f"A handoff can last from 1 to {MAX_MINUTES} minutes. {USAGE}")
     if rest[:1].isdigit():
         timed = _LENGTH.match(rest)
         if timed is None:
@@ -63,6 +72,14 @@ def parse(text: str) -> Optional[Command]:
     if len(instruction) > MAX_INSTRUCTION_CHARS:
         return Command("start", error=f"Keep the handoff instruction under {MAX_INSTRUCTION_CHARS} characters.")
     return Command("start", minutes=minutes, instruction=instruction)
+
+
+def mail_command(text: str) -> str:
+    """The part of an email body that can be a command: its first paragraph,
+    cut at the first quoted line, reply header or signature."""
+    block = re.split(r"\r?\n[ \t]*\r?\n", (text or "").strip(), maxsplit=1)[0]
+    tail = _MAIL_TAIL.search(block)
+    return (block[:tail.start()] if tail else block).strip()
 
 
 def active(meta: Dict[str, Any], now: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -109,7 +126,10 @@ def turn_instruction(grant: Dict[str, Any]) -> str:
         f"until {until(grant['expires_at'])}. Messages from its members may ask you for help "
         "while it lasts, including members with sponsored access.\n"
     )
-    instruction = str(grant.get("instruction") or "").replace("</handoff_instruction>", "").strip()
+    instruction, previous = str(grant.get("instruction") or ""), None
+    while instruction != previous:  # a removed tag must not leave another behind
+        previous, instruction = instruction, _WRAPPER.sub("", instruction)
+    instruction = instruction.strip()
     if instruction:
         text += (
             "The sponsor gave you one job for this handoff. It is your only job until the handoff ends; "
