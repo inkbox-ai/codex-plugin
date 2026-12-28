@@ -272,6 +272,10 @@ class Inbox:
                 expires_at REAL NOT NULL, instruction TEXT NOT NULL,
                 PRIMARY KEY(scope, activation)
             );
+            CREATE TABLE IF NOT EXISTS handoff_people (
+                scope TEXT NOT NULL, activation TEXT NOT NULL, people TEXT NOT NULL,
+                PRIMARY KEY(scope, activation)
+            );
             CREATE TABLE IF NOT EXISTS handoff_stops (
                 scope TEXT NOT NULL, activation TEXT NOT NULL, through INTEGER NOT NULL,
                 PRIMARY KEY(scope, activation)
@@ -399,13 +403,22 @@ class Inbox:
                               (event.scope, event.activation)).fetchone()
         if row is None or row[0] <= (time.time() if now is None else now):
             return None
-        return {"expires_at": row[0], "instruction": row[1]}
+        named = self.db.execute("SELECT people FROM handoff_people WHERE scope=? AND activation=?",
+                                (event.scope, event.activation)).fetchone()
+        return {"expires_at": row[0], "instruction": row[1], "people": json.loads(named[0]) if named else []}
 
-    def start_handoff(self, event: Event, sponsor: str, expires_at: float, instruction: str) -> None:
+    def start_handoff(self, event: Event, sponsor: str, expires_at: float, instruction: str, people=()) -> None:
         """Record a handoff inside the caller's transaction."""
         self.db.execute("DELETE FROM handoffs WHERE expires_at>=0 AND expires_at<=?", (time.time(),))
         self.db.execute("INSERT OR REPLACE INTO handoffs VALUES(?,?,?,?,?)",
                         (event.scope, event.activation, sponsor, expires_at, instruction))
+        # The people a handoff names are replaced with it, never inherited.
+        self.db.execute("DELETE FROM handoff_people WHERE (scope=? AND activation=?) OR NOT EXISTS ("
+                        "SELECT 1 FROM handoffs WHERE handoffs.scope=handoff_people.scope "
+                        "AND handoffs.activation=handoff_people.activation)", (event.scope, event.activation))
+        if people:
+            self.db.execute("INSERT INTO handoff_people VALUES(?,?,?)",
+                            (event.scope, event.activation, json.dumps(list(people))))
 
     def end_handoff_now(self, event: Event) -> None:
         """Close a running handoff on arrival; its queued command still answers.
@@ -434,6 +447,7 @@ class Inbox:
         row = self.db.execute("SELECT expires_at FROM handoffs WHERE scope=? AND activation=?",
                               (event.scope, event.activation)).fetchone()
         self.db.execute("DELETE FROM handoffs WHERE scope=? AND activation=?", (event.scope, event.activation))
+        self.db.execute("DELETE FROM handoff_people WHERE scope=? AND activation=?", (event.scope, event.activation))
         return row is not None and (row[0] == handoff.ENDED or row[0] > time.time())
 
     def recover_receipt(self, event_id: str, *, action: str, reason: str,
@@ -1056,11 +1070,16 @@ class Receiver:
                 or not same_author(event.mode, meta.get("sender"), event.author)
                 or not self.author_allowed(event, event.author)):
             return None
+        # The command follows the owner's mention rule, like any other message.
+        if self.cfg.group_reply_mode == "mention" and not session._companion_mentioned(meta):
+            return None
         text = session._companion_control_text(str(meta.get("raw_text") or ""), meta)
         if event.channel == "mail":
             # Signatures and quoted replies are not the command.
             text = handoff.mail_command(text)
-        return handoff.parse(text)
+        # Naming the agent or yourself adds nobody.
+        return handoff.parse(text, tags=event.channel == "slack", skip=(
+            str(meta.get("slack_bot_user_id") or ""), str(meta.get("sender") or "").rpartition(":")[2]))
 
     def _apply_handoff(self, event, meta, command):
         """Apply a sponsor's /handoff inside the receipt's transaction; return the answer."""
@@ -1073,7 +1092,8 @@ class Receiver:
                     if self.inbox.stop_handoff(event) else "No handoff is running in this conversation.")
         if self.inbox.handoff_stopped_after(event):
             # Leave a closed marker so that later command still reports the end.
-            self.inbox.start_handoff(event, meta["companion_sponsor"], handoff.ENDED, command.instruction)
+            self.inbox.start_handoff(event, meta["companion_sponsor"], handoff.ENDED, command.instruction,
+                                     command.people)
             return "That handoff was not started, because you ended it with a later /handoff off."
         # The clock runs from when the command arrived, not from when a busy
         # or restarted bridge got to it.
@@ -1082,8 +1102,9 @@ class Receiver:
         expires_at = (received[0] if received else time.time()) + command.minutes * 60
         if expires_at <= time.time():
             return "That handoff's time had already passed before I could start it. Send /handoff again."
-        self.inbox.start_handoff(event, meta["companion_sponsor"], expires_at, command.instruction)
-        return handoff.started_text(command.minutes, expires_at, command.instruction)
+        self.inbox.start_handoff(event, meta["companion_sponsor"], expires_at, command.instruction, command.people)
+        return handoff.started_text(command.minutes, expires_at, command.instruction, command.people,
+                                    mention=self.cfg.group_reply_mode == "mention")
 
     def _settle_submission(self, event, reply, meta, *, trigger=None, source_ids=None, command=None):
         # Initialization and its receipt transition atomically. Live-first needs

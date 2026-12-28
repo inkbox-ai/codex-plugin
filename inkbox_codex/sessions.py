@@ -473,8 +473,19 @@ class ContactSession:
         """Apply sender access and mention gates to the current message only."""
         if meta.get("companion_context_only"):
             return False
-        # A sponsor's handoff opens this one conversation for its duration.
-        return self._companion_wakes_unaided(meta) or handoff.active(meta) is not None
+        return self._companion_wakes_unaided(meta) or self._handoff_grant(meta) is not None
+
+    def _handoff_grant(self, meta: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The sponsor's running handoff, when it lets this message wake the agent.
+
+        A handoff widens who may ask, for the people it covers. It leaves the
+        owner's mention rule in place, so a group can keep talking around it.
+        """
+        if meta.get("companion_context_only"):
+            return None
+        if self.cfg.group_reply_mode == "mention" and not self._companion_mentioned(meta):
+            return None
+        return handoff.admitting(meta)
 
     def _companion_wakes_unaided(self, meta: Dict[str, Any]) -> bool:
         """Whether the owner's own settings wake this message, handoff aside."""
@@ -487,7 +498,7 @@ class ContactSession:
     def _handoff_closed(self, meta: Optional[Dict[str, Any]]) -> bool:
         """A turn only a handoff admitted, whose handoff ended before it began."""
         return handoff.guest_turn(meta) and (
-            handoff.active(meta) is None or meta.get("companion_handoff_epoch") != self._handoff_epoch
+            handoff.admitting(meta) is None or meta.get("companion_handoff_epoch") != self._handoff_epoch
         )
 
     def _sponsor_stops_guest(self, text: str, meta: Dict[str, Any]) -> bool:
@@ -736,8 +747,11 @@ class ContactSession:
             prepared = self._imessage_meta(meta, str(meta.get("raw_text", text)))
             meta.update(prepared)
         # Read once: the wake decision and the limits on the turn must agree.
-        grant = None if meta.get("companion_context_only") else handoff.active(meta)
+        grant = self._handoff_grant(meta)
         unaided = self._companion_wakes_unaided(meta)
+        if grant is None and unaided:
+            # The owner's own turns carry the handoff's job, named in it or not.
+            grant = handoff.active(meta)
         quiet = not (unaided or grant is not None)
         meta["companion_generates_reply"] = False
         control_text = self._companion_control_text(str(meta.get("raw_text") or ""), meta)

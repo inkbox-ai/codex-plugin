@@ -498,19 +498,39 @@ conversation for a limited time, without changing your settings anywhere else:
 /handoff 45 help Fred book a venue open it for 45 minutes with a job
 /handoff help Fred book a venue    30 minutes with a job
 /handoff off                       end it now
+@bot /handoff @dana @sam 45       Slack: open it for those two people only
 ```
 
 - **Who can send it.** Only the Companion sponsor of that conversation, in a
   live message with direct access. The same text from anyone else, or in
-  history, is an ordinary message. A mention is not required, but
-  `@agent /handoff 20` works too; on Slack, mention the bot first
-  (`@bot /handoff 20`), since Slack reserves messages that start with `/`.
-- **What it changes.** Until it ends, any message in that conversation can start
-  a turn, whatever the sender's access, and without a mention. The agent still
-  decides whether a reply is warranted. Other conversations keep the table above.
-  Approval answers and bridge controls such as `/stop` keep their usual rules,
-  including the mention in Mention mode; a handoff does not let other members
-  use the controls.
+  history, is an ordinary message. The command follows your group reply
+  setting like any other message: in Mention mode write `@agent /handoff 20`
+  (in email, the agent in To also counts), and an unmentioned `/handoff`,
+  including `/handoff off`, stays background text. On Slack always mention the
+  bot first (`@bot /handoff 20`), since Slack reserves messages that start
+  with `/`.
+- **What it changes.** Until it ends, messages in that conversation can start a
+  turn whatever the sender's access. It changes who may ask, not how: in Mention
+  mode members still have to mention the agent, so the group can keep talking
+  around it, and in Automatic mode the agent still decides whether a reply is
+  warranted. Other conversations keep the table above. Approval answers and
+  bridge controls such as `/stop` keep their usual rules; a handoff does not let
+  other members use the controls.
+- **Named people (Slack).** Tag people in the command to open the conversation
+  for them only: `@bot /handoff @dana @sam 45 close the books`. Everyone else
+  stays background context, as before the handoff. Every person tagged anywhere
+  in the command counts, so `@bot /handoff 20 help @dana book the room` is for
+  Dana only; write a name without a tag to mention someone in the job of a
+  whole-conversation handoff. Put the tags first to keep them out of the job
+  text and to have a number read as the length. Pick each person from Slack's
+  @ menu: a typed `@name` that is not a real tag, a user group, `@here` or
+  `@channel` is refused rather than opening the whole conversation. Up to 20
+  people; tagging the bot or yourself adds nobody. The answer names who can
+  ask, so check it. A new `/handoff` replaces the names along with everything
+  else. Named people get what any member gets during a handoff and nothing
+  more: they cannot start, change or end one. On other channels there are no
+  tags to resolve, so a `/handoff` whose first word is an `@name` or an email
+  address is refused; send it without names to open the whole conversation.
 - **Length.** A leading number is the length, from 1 to 1440 minutes; the
   default is 30. `45m`, `45 min`, `2h` and `2 hours` also work. A number the
   bridge cannot read as a length (`1.5`, `90s`, `-5`) is refused rather than

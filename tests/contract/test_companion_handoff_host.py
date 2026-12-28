@@ -60,11 +60,11 @@ def test_handoff_runs_guest_turns_on_the_real_host_until_it_ends(tmp_path, monke
             await deliver(guest_says(e, 2, '@agent which day works best?'))
             assert len(requests) == baseline and len(sent) == replies
 
-            await deliver(sponsor_says(e, 3, '/handoff 5 Help the group pick a meeting day'))
+            await deliver(sponsor_says(e, 3, '@agent /handoff 5 Help the group pick a meeting day'))
             assert len(requests) == baseline  # answered by the bridge, not the model
             assert len(sent) == replies + 1 and 'For the next 5 minutes' in sent[-1][1]
 
-            await deliver(guest_says(e, 4, 'which day works best?'))
+            await deliver(guest_says(e, 4, '@agent which day would work best?'))
             assert len(requests) == baseline + 1 and len(sent) == replies + 2
             model_input = json.dumps(requests[-1]['input'])
             assert 'Help the group pick a meeting day' in model_input
@@ -72,9 +72,9 @@ def test_handoff_runs_guest_turns_on_the_real_host_until_it_ends(tmp_path, monke
             assert 'sender_access=sponsored' in model_input
             # Earlier quiet context reached the same thread exactly once.
             assert model_input.count('@agent which day works best?') == 1
-            assert model_input.count('/handoff 5 Help the group pick a meeting day') == 1
+            assert model_input.count('@agent /handoff 5 Help the group pick a meeting day') == 1
 
-            await deliver(sponsor_says(e, 5, '/handoff off'))
+            await deliver(sponsor_says(e, 5, '@agent /handoff off'))
             assert len(requests) == baseline + 1
             assert sent[-1][1].startswith('Handoff ended')
 
