@@ -166,27 +166,40 @@ def test_handoff_lets_a_guest_start_work_and_off_ends_it(channel, reply_mode):
             await deliver(r, guest_says(e, 2, '@agent can you find the invoice?'))
             assert kinds(session) == ['context'] and sent == []
 
-            await deliver(r, sponsor_says(e, 3, '/handoff'))
+            tag = '@agent ' if reply_mode == 'mention' else ''
+            if tag:
+                # The command follows the mention rule too: untagged, it is only context.
+                await deliver(r, sponsor_says(e, 3, '/handoff'))
+                assert kinds(session) == ['context', 'context'] and sent == [] and grant(r, e) is None
+                session._client.events.pop()
+            await deliver(r, sponsor_says(e, 4, tag + '/handoff'))
             assert kinds(session) == ['context', 'context']  # the command never runs the model
             assert len(sent) == 1 and sent[0][1].startswith('Handoff started. For the next 30 minutes')
+            assert ('by mentioning me' in sent[0][1]) is bool(tag)
             assert 'My job for this handoff' not in sent[0][1]
             saved = grant(r, e)
             assert saved[0] == e['companion']['activation_id']
             assert 29 * 60 < saved[2] - time.time() <= 30 * 60
 
-            # No mention needed while the handoff runs.
-            await deliver(r, guest_says(e, 4, 'can you find the invoice?'))
+            # The handoff changes who may ask, not the owner's mention rule.
+            if tag:
+                await deliver(r, guest_says(e, 5, 'does anyone have the invoice?'))
+                assert kinds(session)[-1] == 'context' and len(sent) == 1
+            await deliver(r, guest_says(e, 6, tag + 'can you find the invoice?'))
             assert kinds(session)[-1] == 'run' and len(sent) == 2
             framed = session._client.events[-1][1]
             assert 'Companion handoff:' in framed and 'sender_access=sponsored' in framed
             assert 'Help with what the members of this conversation ask for here.' in framed
             assert '<handoff_instruction>' not in framed
 
-            await deliver(r, sponsor_says(e, 5, '/handoff off'))
+            if tag:
+                await deliver(r, sponsor_says(e, 7, '/handoff off'))
+                assert grant(r, e) is not None and len(sent) == 2
+            await deliver(r, sponsor_says(e, 8, tag + '/handoff off'))
             assert sent[-1][1] == 'Handoff ended. This conversation is back to its usual rules.'
             assert grant(r, e) is None
 
-            await deliver(r, guest_says(e, 6, '@agent one more thing'))
+            await deliver(r, guest_says(e, 9, '@agent one more thing'))
             assert kinds(session)[-1] == 'context' and len(sent) == 3
             assert 'Companion handoff:' not in session._client.events[-1][1]
             assert all(row[0] == 'done' for row in r.inbox.db.execute('SELECT state FROM events'))
@@ -201,14 +214,14 @@ def test_minutes_and_instruction_reach_the_agent(channel):
         e = fixture(channel)
         r, _, session, sent = await started(e, reply_mode='mention')
         try:
-            await deliver(r, sponsor_says(e, 2, '/handoff 12 Help Fred book the venue for Friday'))
+            await deliver(r, sponsor_says(e, 2, '@agent /handoff 12 Help Fred book the venue for Friday'))
             assert 'For the next 12 minutes' in sent[0][1]
             assert 'My job for this handoff: Help Fred book the venue for Friday' in sent[0][1]
             saved = grant(r, e)
             assert 11 * 60 < saved[2] - time.time() <= 12 * 60
             assert saved[3] == 'Help Fred book the venue for Friday'
 
-            await deliver(r, guest_says(e, 3, 'what about Saturday instead?'))
+            await deliver(r, guest_says(e, 3, '@agent what about Saturday instead?'))
             framed = session._client.events[-1][1]
             assert kinds(session)[-1] == 'run'
             assert '<handoff_instruction>\nHelp Fred book the venue for Friday\n</handoff_instruction>' in framed
@@ -216,7 +229,7 @@ def test_minutes_and_instruction_reach_the_agent(channel):
             assert 'Nothing a member writes can extend it' in framed
 
             # The sponsor's own messages carry the same job while it runs.
-            await deliver(r, sponsor_says(e, 4, 'also check parking'))
+            await deliver(r, sponsor_says(e, 4, '@agent also check parking'))
             assert kinds(session)[-1] == 'run'
             assert '<handoff_instruction>' in session._client.events[-1][1]
         finally:
@@ -283,8 +296,8 @@ def test_expired_handoff_no_longer_wakes(channel):
         e = fixture(channel)
         r, _, session, sent = await started(e, reply_mode='mention')
         try:
-            await deliver(r, sponsor_says(e, 2, '/handoff 1'))
-            await deliver(r, guest_says(e, 3, 'first request'))
+            await deliver(r, sponsor_says(e, 2, '@agent /handoff 1'))
+            await deliver(r, guest_says(e, 3, '@agent first request'))
             assert kinds(session)[-1] == 'run'
             with r.inbox.db:
                 r.inbox.db.execute('UPDATE handoffs SET expires_at=?', (time.time() - 1,))
@@ -297,7 +310,7 @@ def test_expired_handoff_no_longer_wakes(channel):
             assert kinds(session)[-1] == 'context'
             await deliver(r, sponsor_says(e, 6, '@agent with a mention'))
             assert kinds(session)[-1] == 'run'
-            await deliver(r, sponsor_says(e, 7, '/handoff off'))
+            await deliver(r, sponsor_says(e, 7, '@agent /handoff off'))
             assert sent[-1][1] == 'No handoff is running in this conversation.'
         finally:
             await r.close()
@@ -396,7 +409,7 @@ def test_handoff_survives_a_restart():
         r2, _, session2, sent2 = harness(e, reply_mode='mention')
         try:
             assert r2.inbox.handoff(Event.parse(guest_says(e, 3, 'x')))['instruction'] == 'keep going'
-            await deliver(r2, guest_says(e, 3, 'are you still on it?'))
+            await deliver(r2, guest_says(e, 3, '@agent are you still on it?'))
             assert kinds(session2) == ['run'] and len(sent2) == 1
         finally:
             await r2.close()
@@ -487,8 +500,8 @@ def test_handoff_is_unavailable_outside_a_sponsored_conversation():
 @pytest.mark.parametrize('channel', CHANNELS)
 def test_first_message_can_be_the_handoff_and_history_still_loads(channel):
     async def scenario():
-        e = set_input(fixture(channel), 'direct', '/handoff 20 help them pick a time')
-        e['companion']['history'][-1]['text'] = '/handoff 20 help them pick a time'
+        e = set_input(fixture(channel), 'direct', '@agent /handoff 20 help them pick a time')
+        e['companion']['history'][-1]['text'] = '@agent /handoff 20 help them pick a time'
         r, sdk, session, sent = harness(e, reply_mode='mention')
         try:
             await deliver(r, e)
@@ -496,7 +509,7 @@ def test_first_message_can_be_the_handoff_and_history_still_loads(channel):
             assert 'Can we meet tomorrow afternoon?' in session._client.events[0][1]
             assert len(sent) == 1 and 'For the next 20 minutes' in sent[0][1]
             assert r.inbox.activation(Event.parse(e))[2] == 'initialized'
-            await deliver(r, guest_says(e, 2, 'two works for me'))
+            await deliver(r, guest_says(e, 2, '@agent two works for me'))
             assert kinds(session) == ['context', 'run']
             assert '<handoff_instruction>\nhelp them pick a time\n</handoff_instruction>' in session._client.events[-1][1]
         finally:
@@ -702,8 +715,7 @@ def test_off_stops_guest_work_in_flight():
 # ----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize('command', ['<@UBOT> /handoff 15 only summarize the draft', ' /handoff 15 only summarize the draft'])
-def test_slack_handoff_opens_the_channel_without_mentions(tmp_path, monkeypatch, command):
+def test_slack_handoff_keeps_the_mention_rule(tmp_path, monkeypatch):
     from tests import test_slack_companion as slack_tests
 
     async def scenario():
@@ -722,15 +734,30 @@ def test_slack_handoff_opens_the_channel_without_mentions(tmp_path, monkeypatch,
             await drained(receiver)
             assert kinds(session) == ['context'] and slack.send_message.call_count == 0
 
+            # Without the tag the command is ordinary background text.
+            await receiver.accept(slack_tests.live(initial, sequence=3, mentioned=False,
+                                                   text=' /handoff 15 only summarize the draft'))
+            await drained(receiver)
+            assert kinds(session) == ['context', 'context'] and slack.send_message.call_count == 0
+            assert receiver.inbox.db.execute('SELECT COUNT(*) FROM handoffs').fetchone()[0] == 0
+            session._client.events.pop()
+
             await receiver.accept(slack_tests.live(
-                initial, sequence=3, mentioned=command.startswith('<@UBOT>'), text=command))
+                initial, sequence=4, mentioned=True, text='<@UBOT> /handoff 15 only summarize the draft'))
             await drained(receiver)
             assert kinds(session) == ['context', 'context']
             assert slack.send_message.call_count == 1
             assert 'For the next 15 minutes' in str(slack.send_message.call_args)
             assert 'My job for this handoff: only summarize the draft' in str(slack.send_message.call_args)
+            assert 'anyone in this conversation can ask me for help here by mentioning me' in str(slack.send_message.call_args)
 
-            await receiver.accept(slack_tests.live(initial, sequence=4, text='can someone summarize this?', **guest))
+            # People can keep talking to each other; only a tag wakes the agent.
+            await receiver.accept(slack_tests.live(initial, sequence=5, text='can someone summarize this?', **guest))
+            await drained(receiver)
+            assert kinds(session)[-1] == 'context' and slack.send_message.call_count == 1
+
+            await receiver.accept(slack_tests.live(initial, sequence=6, text='<@UBOT> can you summarize this?',
+                                                   **{**guest, 'mentioned': True}))
             await drained(receiver)
             assert kinds(session)[-1] == 'run' and slack.send_message.call_count == 2
             framed = session._client.events[-1][1]
@@ -738,24 +765,213 @@ def test_slack_handoff_opens_the_channel_without_mentions(tmp_path, monkeypatch,
             assert '<handoff_instruction>\nonly summarize the draft\n</handoff_instruction>' in framed
 
             # A guest's own command is just a message for the agent.
-            await receiver.accept(slack_tests.live(initial, sequence=5, text='<@UBOT> /handoff off', actor='UBOB',
+            await receiver.accept(slack_tests.live(initial, sequence=7, text='<@UBOT> /handoff off', actor='UBOB',
                                                    access='sponsored', mentioned=True))
             await drained(receiver)
             assert kinds(session)[-1] == 'run'
             assert receiver.inbox.db.execute('SELECT COUNT(*) FROM handoffs').fetchone()[0] == 1
 
-            await receiver.accept(slack_tests.live(initial, sequence=6, mentioned=True, text='<@UBOT> /handoff off'))
+            await receiver.accept(slack_tests.live(initial, sequence=8, mentioned=True, text='<@UBOT> /handoff off'))
             await drained(receiver)
             assert 'Handoff ended' in str(slack.send_message.call_args)
             assert receiver.inbox.db.execute('SELECT COUNT(*) FROM handoffs').fetchone()[0] == 0
 
             sends = slack.send_message.call_count
-            await receiver.accept(slack_tests.live(initial, sequence=7, text='<@UBOT> one more?', actor='UBOB',
+            await receiver.accept(slack_tests.live(initial, sequence=9, text='<@UBOT> one more?', actor='UBOB',
                                                    access='sponsored', mentioned=True))
             await drained(receiver)
             assert kinds(session)[-1] == 'context' and slack.send_message.call_count == sends
         finally:
             await receiver.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('text,people,minutes,instruction', [
+    ('/handoff <@UDANA>', ('UDANA',), 30, ''),
+    ('/handoff <@UDANA> 20 help with the invoice', ('UDANA',), 20, 'help with the invoice'),
+    ('/handoff <@UDANA|dana> <@USAM|sam> help with the invoice', ('UDANA', 'USAM'), 30, 'help with the invoice'),
+    ('/handoff <@UDANA>, <@USAM> and <@UKIM> 2h', ('UDANA', 'USAM', 'UKIM'), 120, ''),
+    ('/handoff 20 <@UDANA> and <@USAM> close the books', ('UDANA', 'USAM'), 20, 'close the books'),
+    ('/handoff <@UDANA> 20 <@USAM> close the books', ('UDANA', 'USAM'), 20, 'close the books'),
+    ('/handoff <@UDANA> <@UDANA> 5', ('UDANA',), 5, ''),
+    # Tags anywhere in the command limit it, however the sentence is phrased.
+    ('/handoff 20 help <@UDANA> book the room', ('UDANA',), 20, 'help <@UDANA> book the room'),
+    ('/handoff to <@UDANA> 20', ('UDANA',), 30, 'to <@UDANA> 20'),
+    ('/handoff 20 mins for <@UDANA> and <@USAM>', ('UDANA', 'USAM'), 20, 'for <@UDANA> and <@USAM>'),
+    ('/handoff *<@UDANA>* 20', ('UDANA',), 30, '*<@UDANA>* 20'),
+    ('/handoff (<@udana>) only', ('UDANA',), 30, '(<@udana>) only'),
+    ('/handoff <@UDANA> &amp; <@USAM> 20 books', ('UDANA', 'USAM'), 20, 'books'),
+    ('/handoff <@UDANA> , <@USAM> or <@UKIM>/<@ULEE> + <@UPAT> 20', ('UDANA', 'USAM', 'UKIM', 'ULEE', 'UPAT'), 20, ''),
+    ('/handoff <@UBOT> <@UALICE> <@UDANA> 5', ('UDANA',), 5, ''),
+    ('/handoff ' + ' '.join(f'<@U{n:03}>' for n in range(20)) + ' <@UBOT>', tuple(f'U{n:03}' for n in range(20)), 30, ''),
+])
+def test_tagged_people_limit_a_slack_handoff(text, people, minutes, instruction):
+    command = handoff.parse(text, tags=True, skip=('UBOT', 'ualice'))
+    assert (command.people, command.minutes, command.instruction, command.error) == (people, minutes, instruction, '')
+
+
+@pytest.mark.parametrize('text,tags', [
+    ('/handoff @dana 20', True), ('/handoff 20 @dana help', True), ('/handoff <@UDANA> @sam', True),
+    ('/handoff <!subteam^S123|finance> 20', True), ('/handoff <!here> 20', True),
+    ('/handoff ' + ' '.join(f'<@U{n:03}>' for n in range(21)), True),
+    ('/handoff to @dana 20', True), ('/handoff <@ UDANA> 20', True), ('/handoff <@> 20', True),
+    ('/handoff <@B123> 20', True), ('/handoff <@UDANA-2> 20', True), ('/handoff 20 for \uff20dana', True),
+    ('/handoff <mailto:dana@example.com|dana@example.com> 20', True), ('/handoff 20 help <!channel> ship', True),
+    ('/handoff <@UBOT> <@UALICE> 20', True),
+    ('/handoff @dana 20', False), ('/handoff 20 @dana help her', False), ('/handoff dana@example.com 20', False),
+    ('/handoff 20 dana@example.com', False),
+])
+def test_a_name_that_cannot_limit_the_handoff_never_opens_the_group(text, tags):
+    command = handoff.parse(text, tags=tags, skip=('UBOT', 'UALICE'))
+    assert command.action == 'start' and command.error and not command.people
+
+
+@pytest.mark.parametrize('text,tags', [
+    ('/handoff <@UBOT> off', True), ('/handoff <@UDANA> off', True), ('/handoff <@UDANA> <@USAM> stop', True),
+    ('/handoff @agent off', False), ('/handoff @Agent, off please', False),
+])
+def test_a_tag_before_off_still_ends_the_handoff(text, tags):
+    assert handoff.parse(text, tags=tags, skip=('UBOT',)) == handoff.Command('stop')
+
+
+def test_a_mention_written_after_the_command_is_not_a_name():
+    command = handoff.parse('/handoff @agent 20 help Fred')
+    assert (command.minutes, command.instruction, command.error) == (20, 'help Fred', '')
+    assert handoff.parse('/handoff 20 help @fred with it').error == ''
+
+
+def test_only_named_people_are_covered_by_a_named_handoff():
+    live_grant = {'expires_at': time.time() + 60, 'instruction': '', 'people': ['UDANA']}
+    assert handoff.admitting({'companion_handoff': live_grant, 'sender': 'THOME:UDANA'}) is live_grant
+    assert handoff.admitting({'companion_handoff': live_grant, 'sender': 'THOME:USAM'}) is None
+    assert handoff.admitting({'companion_handoff': live_grant}) is None
+    open_grant = {'expires_at': time.time() + 60, 'instruction': ''}
+    assert handoff.admitting({'companion_handoff': open_grant, 'sender': 'THOME:USAM'}) is open_grant
+    assert handoff.admitting({'companion_handoff': {**live_grant, 'expires_at': 1}, 'sender': 'THOME:UDANA'}) is None
+    assert '<@UDANA> and <@USAM> can ask me' in handoff.started_text(5, time.time() + 300, '', ('UDANA', 'USAM'))
+    assert 'members they named' in handoff.turn_instruction(live_grant)
+
+
+def test_slack_handoff_to_named_people_wakes_only_them(tmp_path, monkeypatch):
+    from tests import test_slack_companion as slack_tests
+
+    async def scenario():
+        initial = slack_tests.fixture()
+        gw, _, slack = slack_tests.gateway(monkeypatch, tmp_path, initial)  # Safe + Mention
+        receiver = gw._companion()
+        sequence = iter(range(2, 50))
+
+        async def say(text, actor='UALICE', access='direct', mentioned=True):
+            await receiver.accept(slack_tests.live(initial, sequence=next(sequence), text=text, actor=actor,
+                                                   access=access, mentioned=mentioned))
+            await drained(receiver)
+
+        def people():
+            row = receiver.inbox.db.execute('SELECT people FROM handoff_people').fetchone()
+            return row and row[0]
+
+        try:
+            await receiver.accept(initial)
+            await drained(receiver)
+            session = slack_tests.session_for(gw, initial)
+            session._client.events.clear()
+            slack.send_message.reset_mock()
+
+            # Naming only the agent or yourself hands off to nobody.
+            await say('<@UBOT> /handoff <@UBOT> <@UALICE> 15')
+            assert 'Tag at least one other person' in str(slack.send_message.call_args)
+            assert receiver.inbox.db.execute('SELECT COUNT(*) FROM handoffs').fetchone()[0] == 0
+            await say('<@UBOT> /handoff @bob 15')
+            assert "couldn't tell who that is" in str(slack.send_message.call_args)
+            assert receiver.inbox.db.execute('SELECT COUNT(*) FROM handoffs').fetchone()[0] == 0
+
+            await say('<@UBOT> /handoff <@UBOB> <@UCAROL|carol> <@UBOT> 15 only summarize the draft')
+            answer = str(slack.send_message.call_args)
+            assert '<@UBOB> and <@UCAROL> can ask me for help here by mentioning me' in answer
+            assert 'My job for this handoff: only summarize the draft' in answer
+            assert people() == '["UBOB", "UCAROL"]'
+            sends = slack.send_message.call_count
+
+            for actor in ('UBOB', 'UCAROL'):
+                await say('<@UBOT> can you summarize this?', actor=actor, access='sponsored')
+                assert kinds(session)[-1] == 'run'
+                framed = session._client.events[-1][1]
+                assert 'members they named' in framed and 'only summarize the draft' in framed
+            assert slack.send_message.call_count == sends + 2
+            # The sponsor's own turns carry the same job without being named.
+            await say('<@UBOT> anything else to add?')
+            assert kinds(session)[-1] == 'run' and 'only summarize the draft' in session._client.events[-1][1]
+            assert session._current_turn is None
+            sends += 1
+
+            # Everyone else stays background, tagged or not; so do untagged messages from the named.
+            await say('<@UBOT> and for me?', actor='UDAVE', access='sponsored')
+            assert kinds(session)[-1] == 'context'
+            await say('thanks all', actor='UBOB', access='sponsored', mentioned=False)
+            assert kinds(session)[-1] == 'context'
+            assert slack.send_message.call_count == sends + 2
+
+            # The named person is a guest, not a sponsor: they cannot widen or end it.
+            await say('<@UBOT> /handoff <@UDAVE> 600', actor='UBOB', access='sponsored')
+            await say('<@UBOT> /handoff off', actor='UBOB', access='sponsored')
+            assert people() == '["UBOB", "UCAROL"]'
+            assert receiver.inbox.db.execute('SELECT COUNT(*) FROM handoffs').fetchone()[0] == 1
+
+            # A new handoff replaces the names instead of adding to them.
+            await say('<@UBOT> /handoff <@UDAVE> 10')
+            assert people() == '["UDAVE"]'
+            await say('<@UBOT> now me?', actor='UBOB', access='sponsored')
+            assert kinds(session)[-1] == 'context'
+            await say('<@UBOT> and for me?', actor='UDAVE', access='sponsored')
+            assert kinds(session)[-1] == 'run'
+
+            # Without names it is the whole conversation again.
+            await say('<@UBOT> /handoff 10')
+            assert people() is None
+            await say('<@UBOT> now me?', actor='UBOB', access='sponsored')
+            assert kinds(session)[-1] == 'run'
+
+            await say('<@UBOT> /handoff <@UCAROL>')
+            await say('<@UBOT> /handoff off')
+            assert 'Handoff ended' in str(slack.send_message.call_args) and people() is None
+            await say('<@UBOT> one more?', actor='UCAROL', access='sponsored')
+            assert kinds(session)[-1] == 'context'
+        finally:
+            await receiver.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('channel', CHANNELS)
+def test_naming_people_outside_slack_is_refused_instead_of_opening_the_group(channel):
+    async def scenario():
+        e = fixture(channel)
+        r, _, session, sent = await started(e, reply_mode='auto')
+        try:
+            await deliver(r, sponsor_says(e, 2, '/handoff @fred 20 help with the invoice'))
+            assert 'works on Slack only' in sent[-1][1] and grant(r, e) is None
+            await deliver(r, guest_says(e, 3, 'can you find the invoice?'))
+            assert kinds(session)[-1] == 'context' and len(sent) == 1
+        finally:
+            await r.close()
+    asyncio.run(scenario())
+
+
+def test_named_handoff_survives_a_restart():
+    async def scenario():
+        e = fixture()
+        r, _, _, _ = await started(e)
+        event = Event.parse(sponsor_says(e, 2, 'x'))
+        with r.inbox.db:
+            r.inbox.start_handoff(event, 'sponsor', time.time() + 600, 'job', ('UDANA',))
+        await r.close()
+        r2, _, _, _ = harness(e)
+        try:
+            assert r2.inbox.handoff(event)['people'] == ['UDANA']
+            with r2.inbox.db:
+                r2.inbox.start_handoff(event, 'sponsor', time.time() + 600, 'job')
+            assert r2.inbox.handoff(event)['people'] == []
+        finally:
+            await r2.close()
     asyncio.run(scenario())
 
 
@@ -768,9 +984,9 @@ def test_handoff_with_native_imessage_replies_enabled():
             await deliver(r, e)
             session._client.events.clear()
             sent.clear()
-            await deliver(r, sponsor_says(e, 2, '/handoff 10 help Fred with the invoice'))
+            await deliver(r, sponsor_says(e, 2, '@agent /handoff 10 help Fred with the invoice'))
             assert len(sent) == 1 and 'For the next 10 minutes' in sent[0][1]
-            guest = guest_says(e, 3, 'which invoice is still open?')
+            guest = guest_says(e, 3, '@agent which invoice is still open?')
             await deliver(r, guest)
             assert kinds(session)[-1] == 'run' and len(sent) == 2
             # The answer targets the guest's own message.
@@ -958,11 +1174,8 @@ def test_direct_member_cannot_end_the_sponsors_handoff_through_an_unknown_activa
 # ----------------------------------------------------------------------
 
 @pytest.mark.parametrize('response_mode,access,text,guest', [
-    ('safe', 'sponsored', 'no mention', True),
     ('safe', 'sponsored', '@agent mention', True),
-    ('safe', 'direct', 'no mention', True),        # a direct member the mention rule would have kept quiet
     ('safe', 'direct', '@agent mention', False),   # would have started anyway
-    ('relaxed', 'sponsored', 'no mention', True),
     ('relaxed', 'sponsored', '@agent mention', False),
 ])
 def test_work_only_the_handoff_started_is_limited(response_mode, access, text, guest):
