@@ -4,6 +4,7 @@
 
 - Skip a hosted occurrence when model access is unavailable and keep the recurring job scheduled.
 - Keep the original reply address for reminders scheduled from a direct email. Preserve manual runs, retries and catch-up for hosted schedules.
+- Allow more time to load a conversation before sending a message to the agent.
 
 ## 0.2.55 (unreleased)
 
