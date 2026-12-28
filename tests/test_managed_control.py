@@ -283,6 +283,7 @@ def test_schedule_poll_reports_only_confirmed_tool_failure(tmp_path, monkeypatch
         receipt = control.schedules(command)
         assert receipt == control.schedules(command)
         assert receipt['run_id'] == run_id == accepted['run_id']
+        assert control.schedules(command | {'action': 'cancel_schedule'}) == receipt
         assert receipt['status'] == status
         assert receipt.get('error_code') == code
         assert receipt.get('execution_stopped', False) == (status == 'uncertain')

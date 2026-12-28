@@ -121,13 +121,15 @@ class ManagedControl:
                 return _schedule_status(receipt)
             if action == 'cancel_schedule' and set(data) in (fields | {'occurrence_id', 'due'}, fields | {'occurrence_id', 'due', 'admitted_at'}):
                 receipt = store.cancel_occurrence(data['job_id'], data['revision'], data['occurrence_id'], data['due'])
-                return _schedule_status(receipt)
-            if action != 'invoke_schedule' or set(data) not in (fields | {'occurrence_id', 'due'}, fields | {'occurrence_id', 'due', 'admitted_at'}):
+            elif action == 'invoke_schedule' and set(data) in (fields | {'occurrence_id', 'due'}, fields | {'occurrence_id', 'due', 'admitted_at'}):
+                try:
+                    receipt = store.accept_occurrence(data['job_id'], data['revision'], data['occurrence_id'], data['due'], admitted_at=data.get('admitted_at'))
+                except OccurrenceRejected:
+                    return {'status': 'rejected', 'execution_stopped': True, 'reason': 'schedule_changed_or_not_due'}
+            else:
                 raise ValueError('Unknown action or fields')
-            try:
-                receipt = store.accept_occurrence(data['job_id'], data['revision'], data['occurrence_id'], data['due'], admitted_at=data.get('admitted_at'))
-            except OccurrenceRejected:
-                return {'status': 'rejected', 'execution_stopped': True, 'reason': 'schedule_changed_or_not_due'}
+            if action == 'cancel_schedule' and not receipt.get('id'):
+                return _schedule_status(receipt)
             run_id = receipt.get('id')
             return {
                 **_schedule_status(receipt),
