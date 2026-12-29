@@ -2,6 +2,7 @@
 
 ## 0.2.56 (unreleased)
 
+- Keep recurring schedules running when a cancellation arrives before the scheduled task starts.
 - Preserve execution times and output references when a cancellation arrives after a scheduled run finishes.
 - Skip a hosted occurrence when model access is unavailable and keep the recurring job scheduled.
 - Keep the original reply address for reminders scheduled from a direct email. Preserve manual runs, retries and catch-up for hosted schedules.

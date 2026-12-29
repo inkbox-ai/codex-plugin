@@ -207,6 +207,28 @@ def test_cancellation_before_delivery_survives_restart(store):
             restarted.accept_occurrence(saved['id'], registration['revision'], 'cancel-before', 1120, now=1120)
 
 
+@pytest.mark.parametrize('scoped', [False, True])
+def test_cancel_before_delivery_advances_only_the_matching_slot(store, monkeypatch, scoped):
+    if scoped:
+        monkeypatch.setenv('COMPUTERS_MODEL_ROUTES', '{}')
+        store.use_external_timer()
+    saved = job(store, catch_up=True)
+    revision = acknowledge(store)['revision']
+    for rev, due in [(revision + 1, 1060), (revision, 1120)]:
+        store.cancel_occurrence(saved['id'], rev, f'stale-{due}', due)
+        assert store.get(saved['id'])['next_run'] == 1060
+    command = (saved['id'], revision, 'cancelled', 1060)
+    store.cancel_occurrence(*command)
+    store.cancel_occurrence(*command)
+    assert store.accept_occurrence(*command, now=1120)['status'] == 'cancelled'
+    assert store.get(saved['id'])['next_run'] == 1120
+    assert [r['status'] for r in store.runs()] == ['missed']
+    next_revision = acknowledge(store)['revision']
+    result = store.accept_occurrence(saved['id'], next_revision, 'next', 1120, now=1120)
+    assert result['status'] == 'pending'
+    assert result['count'] == 1
+
+
 def test_cancellation_of_accepted_pending_occurrence_prevents_execution(store):
     saved = job(store)
     registration = acknowledge(store)

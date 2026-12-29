@@ -770,6 +770,12 @@ class ScheduleStore:
             if prior and prior['run_id']:
                 self.db.execute("UPDATE runs SET status='cancelled',finished_at=? WHERE id=? AND status='pending'", (time.time(), prior['run_id']))
                 return self._run(prior['run_id'])
+            # A cancellation can arrive before the timer dispatch that advances the clock.
+            if not prior and not self._active(job_id):
+                row = self.db.execute("""SELECT * FROM jobs WHERE id=? AND registration_revision=?
+                    AND next_run=? AND enabled=1 AND deleted=0""", (job_id, revision, due)).fetchone()
+                if row:
+                    self._materialize_safely(self._job(row), due, skip=True)
             if self._scoped_dispatch():
                 self.db.execute("""UPDATE runs SET status='cancelled',finished_at=?
                     WHERE status='pending' AND job_id=? AND created_at=?
