@@ -147,6 +147,10 @@ def test_pending_schedule_waits_for_reauthorization_after_restart(tmp_path, monk
             assert first.status == 200 and json.loads(first.text)["status"] == "pending"
             if requested:
                 assert json.loads(first.text)["run_id"] == requested["id"]
+            else:
+                active, = store.registrations(pending_only=True)
+                assert active["next_due"] is None
+                store.acknowledge_registration(job["id"], active["revision"])
             assert not store.registrations(pending_only=True)
             await gateway._scheduler.close()
             store.use_external_timer()
@@ -243,6 +247,9 @@ def test_recovery_retires_previous_occurrence_and_cannot_reuse_its_grant(tmp_pat
                    "occurrence_id": "old", "due": 1060}
         old = control.schedules(command)["run_id"]
         store.claim(admitted={old})
+        active, = store.registrations(pending_only=True)
+        assert active["revision"] > revision and active["next_due"] is None
+        store.acknowledge_registration(job["id"], active["revision"])
         assert not store.registrations(pending_only=True)
         store.recover_interrupted()
         retry = store.recover(old, acknowledge_duplicate_risk=True)
@@ -284,9 +291,17 @@ def test_settings_drain_waits_for_sync_and_admitted_work_only(tmp_path):
         assert drain() == (0, 1)
         store.claim(now=1022, admitted=scheduler._grants)
         scheduler._grants.clear()
+        assert drain() == (1, 1)
+        running, = store.registrations(pending_only=True)
+        assert running["next_due"] is None
+        store.acknowledge_registration(job["id"], running["revision"])
         assert drain() == (0, 1)
         store.finish(run["id"], "succeeded", now=1023)
         assert drain() == (1, 0)
+        finished, = store.registrations(pending_only=True)
+        assert finished["revision"] > running["revision"]
+        store.acknowledge_registration(job["id"], finished["revision"])
+        assert drain() == (0, 0)
 
 
 def test_event_and_auxiliary_threads_require_responses(monkeypatch):

@@ -601,16 +601,9 @@ class ScheduleStore:
                 continue
             active = self._active(job['id'])
             due = None if active else job['next_run']
-            if scoped and active and active['status'] != 'uncertain':
-                if self._bound(active['id']):
-                    # Claim, session and run-count updates advance the local
-                    # revision. Publishing them mid-run would revoke its grant.
-                    if pending_only:
-                        continue
-                elif active['status'] == 'pending':
-                    # Use a new revision and the request time for dispatch.
-                    # The represented due range and normal cadence stay intact.
-                    due = active['created_at']
+            if scoped and active and active['status'] == 'pending' and not self._bound(active['id']):
+                # Only an unassigned manual request needs a new dispatch.
+                due = active['created_at']
             registration = {
                 'job_id': job['id'], 'revision': job['registration_revision'],
                 'enabled': enabled and job['enabled'] and not job['deleted'],
