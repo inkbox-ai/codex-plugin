@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.57 (unreleased)
+
+Require Inkbox SDK 0.7.67 for consistent SMS consent errors and model selection.
+
 ## 0.2.56 (unreleased)
 
 - Keep recurring schedules running when a cancellation arrives before the scheduled task starts.

@@ -82,7 +82,7 @@ jobs:
       - name: Install bridge + test deps
         run: |
           uv pip install --system \
-            "inkbox==0.7.63" \
+            "inkbox==0.7.67" \
             -e . pytest
 
       - name: Install pinned Codex
