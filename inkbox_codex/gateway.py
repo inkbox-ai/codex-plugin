@@ -1755,7 +1755,12 @@ class InkboxGateway:
         if scheduler is None or scheduler.store is None:
             return {"ready": transport_ready, "active": active, "unknown": True}
         executions = scheduler.store.status()['executions']
-        active += sum(executions.get(state, 0) for state in ('pending', 'starting', 'running'))
+        # An unadmitted request cannot run until the controller sees the new
+        # generation. Let it survive a drain in SQLite. Unsynced registrations
+        # still fence shutdown, as do grants in hand and started executions.
+        grants = getattr(scheduler, '_grants', None)
+        pending = len(grants) if self._managed_draining and grants is not None else executions.get('pending', 0)
+        active += pending + executions.get('starting', 0) + executions.get('running', 0)
         return {
             "ready": transport_ready, "active": active + inbox.get("pending_count", 0),
             "last_completed_unix_ms": last_completed,

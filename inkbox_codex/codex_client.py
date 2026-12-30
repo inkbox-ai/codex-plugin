@@ -480,6 +480,12 @@ class CodexAppServerClient:
             "config": config or None,
             "serviceName": "inkbox-codex",
         }
+        if "COMPUTERS_MODEL_ROUTES" in os.environ:
+            from .hosted import require_responses
+
+            require_responses(self.cfg.codex_model)
+            config["shell_environment_policy.exclude"] = ["OPENAI_API_KEY"]
+            params["config"] = config
         if not self.tools_enabled:
             # app-server has no single `tools: []` thread option. These are
             # its host-native gates for every built-in/external tool source.

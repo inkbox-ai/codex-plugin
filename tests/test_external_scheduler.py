@@ -96,6 +96,30 @@ def test_external_backlog_advances_in_one_dispatch(store, delay, catch_up):
     assert store.accept_occurrence(saved['id'], registration['revision'], 'backlog', 1060, now=now)['status'] in {'succeeded', 'missed'}
 
 
+@pytest.mark.parametrize('schedule', [
+    {'kind': 'interval', 'seconds': 600},
+    {'kind': 'cron', 'expression': '*/10 * * * *', 'timezone': 'UTC'},
+])
+@pytest.mark.parametrize('catch_up', [False, True])
+def test_delayed_refusal_skips_only_its_slot(store, monkeypatch, schedule, catch_up):
+    monkeypatch.setenv('COMPUTERS_MODEL_ROUTES', '{}')
+    store.use_external_timer()
+    saved = store.create('Example', 'Check status', schedule, now=1200, catch_up=catch_up)
+    revision = acknowledge(store)['revision']
+    for now in (2405, 2406):
+        assert store.accept_occurrence(saved['id'], revision, 'denied', 1800, now=now, skip=True) == {'status': 'missed'}
+        assert store.get(saved['id'])['next_run'] == 2400
+        assert store.claim(now=now) is None
+    missed, = store.db.execute('SELECT status,source,first_due,last_due,count FROM runs')
+    assert tuple(missed) == ('missed', 'paused', 1800, 1800, 1)
+    advanced = acknowledge(store)
+    receipt = store.accept_occurrence(saved['id'], advanced['revision'], 'allowed', 2400, now=2407)
+    claimed = store.claim(now=2407, admitted={receipt['id']})
+    assert claimed['id'] == receipt['id']
+    assert claimed['first_due'] == claimed['last_due'] == 2400
+    assert store.get(saved['id'])['next_run'] == 3000
+
+
 def test_edit_pause_and_delete_invalidate_registration(store):
     saved = job(store)
     first = acknowledge(store)
@@ -181,6 +205,28 @@ def test_cancellation_before_delivery_survives_restart(store):
         assert restarted.claim(now=1060) is None
         with pytest.raises(ValueError):
             restarted.accept_occurrence(saved['id'], registration['revision'], 'cancel-before', 1120, now=1120)
+
+
+@pytest.mark.parametrize('scoped', [False, True])
+def test_cancel_before_delivery_advances_only_the_matching_slot(store, monkeypatch, scoped):
+    if scoped:
+        monkeypatch.setenv('COMPUTERS_MODEL_ROUTES', '{}')
+        store.use_external_timer()
+    saved = job(store, catch_up=True)
+    revision = acknowledge(store)['revision']
+    for rev, due in [(revision + 1, 1060), (revision, 1120)]:
+        store.cancel_occurrence(saved['id'], rev, f'stale-{due}', due)
+        assert store.get(saved['id'])['next_run'] == 1060
+    command = (saved['id'], revision, 'cancelled', 1060)
+    store.cancel_occurrence(*command)
+    store.cancel_occurrence(*command)
+    assert store.accept_occurrence(*command, now=1120)['status'] == 'cancelled'
+    assert store.get(saved['id'])['next_run'] == 1120
+    assert [r['status'] for r in store.runs()] == ['missed']
+    next_revision = acknowledge(store)['revision']
+    result = store.accept_occurrence(saved['id'], next_revision, 'next', 1120, now=1120)
+    assert result['status'] == 'pending'
+    assert result['count'] == 1
 
 
 def test_cancellation_of_accepted_pending_occurrence_prevents_execution(store):

@@ -110,6 +110,7 @@ class _Turn:
     a2a_context: Optional[Dict[str, Any]] = None
     capture_tools: bool = False
     model: Optional[str] = None
+    model_key: Optional[str] = field(default=None, repr=False)
     browser_permission_mode: Optional[str] = None
     hosted_sms_context: Optional[Dict[str, Any]] = None
     activity_handler: Optional[Callable[[str, str], None]] = None
@@ -1439,7 +1440,14 @@ class ContactSession:
                 except Exception:
                     tmp.unlink(missing_ok=True)
                     raise
-            client = await self._ensure_client()
+            # A scoped key belongs to exactly one app-server process. Resume
+            # the native thread, including after a read-only history connection.
+            if turn.model_key is not None:
+                async with self._client_lock:
+                    await self.close()
+                    client = await self._connect_client(turn)
+            else:
+                client = await self._ensure_client()
             chat_progress.stage("prepare")
             if not self._interrupting and turn.conversation is None:
                 await self._flush_context()
@@ -1615,6 +1623,10 @@ class ContactSession:
                     await typing_task
                 except asyncio.CancelledError:
                     pass
+            if turn.model_key is not None:
+                turn.model_key = None
+                async with self._client_lock:
+                    await self.close()
             self._current_turn = None
 
         # Route the result. Capture turns hand the text back to their waiter and
@@ -1819,10 +1831,10 @@ class ContactSession:
             self._worker = asyncio.create_task(self._drain())
         return await future
 
-    async def run_chat(self, query, event_handler, request_handler, before_submit=None, model=None, permission_mode="ask"):
+    async def run_chat(self, query, event_handler, request_handler, before_submit=None, model=None, permission_mode="ask", model_key=None):
         future = asyncio.get_running_loop().create_future()
         await self._queue.put(_Turn(text=query, future=future, capture_tools=True,
-                                   progress=chat_progress.current.get(),
+                                   progress=chat_progress.current.get(), model_key=model_key,
                                    event_handler=event_handler, request_handler=request_handler, before_submit=before_submit, model=model, browser_permission_mode=permission_mode))
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._drain())
@@ -1858,7 +1870,7 @@ class ContactSession:
         async with self._client_lock:
             return await self._connect_client()
 
-    async def _connect_client(self) -> CodexAppServerClient:
+    async def _connect_client(self, scoped_turn=None) -> CodexAppServerClient:
         if self._client is not None:
             if (getattr(self._client, "is_alive", True)
                     and (self._turn_active or time.monotonic() - self._catalog_refreshed_at < 300)):
@@ -1889,6 +1901,11 @@ class ContactSession:
         # including when a native thread is resumed after reconnect.
         client_cfg = (replace(self.cfg, codex_approval_policy="on-request", codex_sandbox="workspace-write")
                       if self.chat_id.startswith("chat:") else self.cfg)
+        process_env = {**os.environ, "INKBOX_CODEX_CHAT_ID": self.chat_id, HOST_ENV: self._host_epoch}
+        if scoped_turn is not None:
+            client_cfg = replace(client_cfg, codex_model=scoped_turn.model)
+            process_env.update(OPENAI_API_KEY=scoped_turn.model_key, CODEX_MODEL=scoped_turn.model,
+                               COMPUTERS_NATIVE_MODEL=scoped_turn.model)
         server_config = deepcopy(self.mcp_server_config)
         if self.chat_id.startswith("chat:"):
             server_config["default_tools_approval_mode"] = "prompt"
@@ -1898,7 +1915,7 @@ class ContactSession:
             mcp_server_config=server_config,
             approval_handler=self._handle_codex_request,
             # Shell-invoked local commands use the same conversation as MCP.
-            process_env={**os.environ, "INKBOX_CODEX_CHAT_ID": self.chat_id, HOST_ENV: self._host_epoch},
+            process_env=process_env,
             force_tool_approval=self.chat_id.startswith("chat:"),
         )
         # Capture what we resumed from before it's overwritten with the new
